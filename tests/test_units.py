@@ -1,0 +1,137 @@
+"""Small units that do not need HTCondor or Skaha."""
+
+from __future__ import annotations
+
+import json
+import threading
+from pathlib import Path
+
+import pytest
+
+from canfar_pool import probe
+from canfar_pool.condor_config import write_configs
+from canfar_pool.flavour import Flavour
+from canfar_pool.image import slug
+from canfar_pool.launcher import Launcher
+from canfar_pool.layout import PoolLayout, Settings
+from canfar_pool.skaha import SkahaError, call_with_retries
+
+
+def test_slug_is_stable_and_short():
+    image = "images.canfar.net/lsst/sciplat-lab:20261107"
+    assert slug(image) == "sciplat-lab-5fca2d"
+    assert slug(image) == slug(image)
+    assert slug("images.canfar.net/skaha/astroml:latest") != slug(image)
+    assert len(slug(image)) <= 19
+
+
+def test_settings_round_trip(tmp_path: Path):
+    layout = PoolLayout(tmp_path)
+    settings = Settings(user="alice")
+    settings.enable_image("img:1", 20)
+    settings.enable_image("img:2", 5)
+    assert settings.default_image == "img:1"
+    layout.save_settings(settings)
+    loaded = layout.load_settings()
+    assert loaded == settings
+    data = json.loads(layout.settings_file.read_text())
+    data["from_the_future"] = 1
+    layout.settings_file.write_text(json.dumps(data))
+    assert layout.load_settings() == settings
+    write_configs(layout, settings, "10.0.0.1")
+    for path in (layout.head_config, layout.worker_config, layout.env_file, layout.scheduler_env_file):
+        assert path.read_text()
+    assert f"CONDOR_CONFIG={layout.head_config}" in layout.env_file.read_text()
+    assert "CANFAR_POOL_DIR" in layout.env_file.read_text()
+    assert 'SET CanfarImage = "img:1"' in layout.head_config.read_text()
+    assert "TARGET.CanfarImage == MY.CanfarImage" in layout.worker_config.read_text()
+    assert "TARGET.Owner == MY.CanfarOwner" in layout.worker_config.read_text()
+
+
+def test_head_addr(tmp_path: Path):
+    layout = PoolLayout(tmp_path)
+    assert layout.read_head_addr() is None
+    layout.head_addr.write_text("10.0.0.9:9618\n")
+    assert layout.read_head_addr() == ("10.0.0.9", 9618)
+    layout.head_addr.write_text("garbage\n")
+    assert layout.read_head_addr() is None
+
+
+def test_pool4_differs_by_path(tmp_path: Path):
+    a = PoolLayout(tmp_path / "a")
+    b = PoolLayout(tmp_path / "b")
+    assert a.pool4 != b.pool4
+    assert a.session_prefix.startswith("cfp-")
+
+
+class _Recorder:
+    def __init__(self):
+        self.calls = []
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        return [f"id{n}" for n in range(kwargs["replicas"])]
+
+
+def test_launcher_names_and_command(tmp_path: Path):
+    layout = PoolLayout(tmp_path)
+    settings = Settings(user="alice", default_image="img:1", images={"img:1": 10}, release_dir=str(tmp_path))
+    client = _Recorder()
+    launcher = Launcher(layout, settings, client)
+    base, ids = launcher.launch("img:1", Flavour(2, 8), 3)
+    other, _ = launcher.launch("img:1", Flavour(2, 8), 1)
+    assert base != other
+    assert len(ids) == 3
+    first, second = client.calls
+    assert first["name"] == base and second["name"] == other + "-1"
+    assert Flavour.in_session_name(first["name"] + "-2", layout.session_prefix) == Flavour(2, 8)
+    assert first["image"] == "img:1" and first["cmd"] == "bash"
+    assert first["args"] == f"{layout.startd_script(settings)} {tmp_path}"
+    assert first["env"]["CANFAR_POOL_BASE"] == base
+    assert first["env"]["CANFAR_POOL_IMAGE"] == "img:1"
+    assert all(c.isalnum() or c == "-" for c in first["name"])
+
+
+def test_call_with_retries():
+    attempts = []
+
+    def flaky():
+        attempts.append(1)
+        if len(attempts) < 3:
+            raise RuntimeError("busy")
+        return "ok"
+
+    assert call_with_retries("x", flaky, retries=3, sleep=lambda _: None) == "ok"
+    with pytest.raises(SkahaError, match="failed after 2 attempts"):
+        call_with_retries("x", lambda: 1 / 0, retries=2, sleep=lambda _: None)
+
+
+def test_probe_reports_open_refused_and_greeting():
+    listener = probe._Listener(0)
+    port = listener.sock.getsockname()[1]
+    try:
+        result = probe.try_connect("127.0.0.1", port, expect_greeting=True)
+        assert result["outcome"] == "open" and result["greeting"] is True
+    finally:
+        listener.close()
+    assert probe.try_connect("127.0.0.1", port, timeout=2)["outcome"] == "refused"
+
+
+def test_probe_worker_role(tmp_path: Path):
+    head = probe._Listener(0)
+    port = head.sock.getsockname()[1]
+    (tmp_path / "head.json").write_text(
+        json.dumps({"ip": "127.0.0.1", "port": 0, "targets": [["127.0.0.1", port, True]]})
+    )
+    thread = threading.Thread(target=probe.run_worker, args=(tmp_path, 20))
+    thread.start()
+    try:
+        assert probe._wait_for(tmp_path / "worker_result.json", 10)
+        (tmp_path / "reverse_done").write_text("done\n")
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+        result = json.loads((tmp_path / "worker_result.json").read_text())
+        assert result["to_head"][0]["outcome"] == "open"
+        assert result["to_head"][0]["greeting"] is True
+    finally:
+        head.close()

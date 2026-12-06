@@ -1,0 +1,7 @@
+#!/bin/bash
+# Run canfar-pool from this checkout, without installing it.
+# Needs a Python that has canfar, cryptography and pyvo (the LSST env does).
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+export PYTHONPATH="$here/src${PYTHONPATH:+:$PYTHONPATH}"
+exec python3 -m canfar_pool.cli "$@"

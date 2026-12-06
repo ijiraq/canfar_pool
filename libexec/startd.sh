@@ -1,0 +1,113 @@
+#!/bin/bash
+# Join the canfar-pool HTCondor pool as an execute node.
+#
+# This is the command of a worker headless session.  It reads the head's
+# address from the pool directory, runs condor_master (with one startd) in
+# the foreground, and exits when HTCondor shuts down, which ends the
+# session.
+#
+# usage: startd.sh POOL_DIR
+#
+# Environment, set by the launcher:
+#   CANFAR_POOL_BASE           base of the worker name; REPLICA_ID is appended
+#   CANFAR_POOL_IMAGE          container image this worker advertises
+#   CANFAR_POOL_CORES          cores of this session
+#   CANFAR_POOL_RAM_GB         memory of this session, GB
+#   CANFAR_POOL_MEMORY_MARGIN  fraction of the memory the guard keeps free
+#   CANFAR_POOL_RELEASE        pinned release directory (optional)
+
+set -u
+
+POOL_DIR=${1:?usage: startd.sh POOL_DIR}
+
+# Resolve Condor: prefer the shared install next to the release, else
+# POOL_DIR is not where binaries live.
+release_dir=${CANFAR_POOL_RELEASE:-}
+if [ -z "$release_dir" ] && [ -f "$POOL_DIR/etc/pool.json" ]; then
+  release_dir=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('release_dir',''))" "$POOL_DIR/etc/pool.json" 2>/dev/null || true)
+fi
+# Published layout: PREFIX/{releases/<ver>,condor/{deb13,el8}}.
+prefix=${CANFAR_POOL_PREFIX:-}
+if [ -z "$prefix" ] && [ -n "$release_dir" ]; then
+  if [ -d "$release_dir/../../condor" ]; then
+    prefix=$(cd "$release_dir/../.." && pwd)
+  elif [ -d "$release_dir/../condor" ]; then
+    prefix=$(cd "$release_dir/.." && pwd)
+  elif [ -d "$release_dir/condor" ]; then
+    prefix=$release_dir
+  fi
+fi
+RELEASE=""
+if [ -n "$prefix" ] && [ -d "$prefix/condor" ]; then
+  glibc=$(ldd --version 2>&1 | awk '/ldd/{print $NF; exit}')
+  major=${glibc%%.*}
+  minor=${glibc#*.}; minor=${minor%%.*}
+  if [ "${major:-0}" -gt 2 ] || { [ "${major:-0}" -eq 2 ] && [ "${minor:-0}" -ge 38 ]; }; then
+    cand=$prefix/condor/deb13
+  else
+    cand=$prefix/condor/el8
+  fi
+  [ -x "$cand/sbin/condor_master" ] || cand=$prefix/condor/el8
+  [ -x "$cand/sbin/condor_master" ] || cand=$prefix/condor/deb13
+  [ -x "$cand/sbin/condor_master" ] || cand=$prefix/condor/current
+  [ -x "$cand/sbin/condor_master" ] && RELEASE=$cand
+fi
+if [ -z "${RELEASE:-}" ] && [ -n "$release_dir" ] && [ -x "$release_dir/condor/current/sbin/condor_master" ]; then
+  RELEASE=$(cd "$release_dir/condor/current" && pwd)
+fi
+if [ -z "${RELEASE:-}" ] || [ ! -x "$RELEASE/sbin/condor_master" ]; then
+  echo "canfar-pool startd: HTCondor not found; set CANFAR_POOL_PREFIX" >&2
+  exit 2
+fi
+
+cores=${CANFAR_POOL_CORES:?CANFAR_POOL_CORES is not set}
+ram_gb=${CANFAR_POOL_RAM_GB:?CANFAR_POOL_RAM_GB is not set}
+worker="${CANFAR_POOL_BASE:-cfp-manual}-${REPLICA_ID:-1}"
+
+export USER=${USER:-$(id -un)}
+export HOME=${HOME:-/arc/home/$USER}
+
+export CANFAR_POOL_WORKER=$worker
+export CANFAR_POOL_FLAVOUR="c${cores}-m${ram_gb}"
+export CANFAR_POOL_RAM_MB=$((ram_gb * 1024))
+export CANFAR_POOL_SESSION_ID=${skaha_sessionid:-}
+export CANFAR_POOL_LOG="$POOL_DIR/log/workers/$worker"
+export CANFAR_POOL_IMAGE=${CANFAR_POOL_IMAGE:?CANFAR_POOL_IMAGE is not set}
+
+scratch=/scratch
+[ -w "$scratch" ] || scratch=${TMPDIR:-/tmp}
+export CANFAR_POOL_LOCAL="$scratch/canfar-pool/$worker"
+
+mkdir -p "$CANFAR_POOL_LOG" "$CANFAR_POOL_LOCAL"/{execute,lock,run,spool} || exit 2
+log="$CANFAR_POOL_LOG/bootstrap.log"
+say() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*" | tee -a "$log"; }
+
+if ! read -r head_addr < "$POOL_DIR/head.addr"; then
+    say "no head address in $POOL_DIR/head.addr; is the pool started?"
+    exit 3
+fi
+export CANFAR_POOL_HEAD=${head_addr%%:*}
+
+export CONDOR_CONFIG="$POOL_DIR/etc/condor_config.worker"
+export PATH="$RELEASE/bin:$RELEASE/sbin:$PATH"
+# The image's own libraries must not shadow the ones the release ships.
+unset LD_LIBRARY_PATH PYTHONPATH PYTHONHOME
+
+say "worker $worker image $CANFAR_POOL_IMAGE flavour $CANFAR_POOL_FLAVOUR" \
+    "session ${CANFAR_POOL_SESSION_ID:-unknown} host $(hostname) head $head_addr"
+
+# Prefer the release's interpreter for memguard; fall back to system python3.
+guard="$(dirname "$(readlink -f "$0")")/memguard.py"
+py=${CANFAR_POOL_PYTHON:-}
+if [ -z "$py" ] && [ -n "${release_dir:-}" ] && [ -x "$release_dir/venv/bin/python" ]; then
+  py=$release_dir/venv/bin/python
+fi
+py=${py:-python3}
+"$py" "$guard" --margin "${CANFAR_POOL_MEMORY_MARGIN:-0.05}" >> "$log" 2>&1 &
+guard_pid=$!
+
+"$RELEASE/sbin/condor_master" -f
+rc=$?
+kill "$guard_pid" 2>/dev/null
+say "condor_master exited with $rc"
+exit $rc
