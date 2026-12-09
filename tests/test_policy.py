@@ -54,7 +54,7 @@ def job(**attrs: object) -> classad.ClassAd:
 
 
 def worker(tmp_path: Path, cpus: int, memory_mb: int, image: str = IMAGE, owner: str = "alice") -> classad.ClassAd:
-    settings = Settings(user="alice", default_image=IMAGE, images={IMAGE: 10})
+    settings = Settings(service_user="alice", default_image=IMAGE)
     start = macros(render_worker(PoolLayout(tmp_path), settings))["START"]
     ad = classad.ClassAd(
         {"Cpus": cpus, "Memory": memory_mb, "CanfarImage": image, "CanfarOwner": owner}
@@ -104,7 +104,7 @@ def test_a_running_job_never_fits_a_smaller_worker(tmp_path):
 
 
 def lost_worker_hold(tmp_path: Path) -> str:
-    settings = Settings(user="alice", default_image=IMAGE, images={IMAGE: 10})
+    settings = Settings(service_user="alice", default_image=IMAGE)
     text = render_head(PoolLayout(tmp_path), settings, "10.1.2.3")
     return re.search(r"SET PeriodicHold = (.*)", text).group(1)
 
@@ -134,7 +134,7 @@ def test_the_hold_fires_once_per_lost_worker(tmp_path):
 
 
 def test_head_gives_dagman_the_whole_environment(tmp_path):
-    settings = Settings(user="alice", default_image=IMAGE, images={IMAGE: 10})
+    settings = Settings(service_user="alice", default_image=IMAGE)
     values = macros(render_head(PoolLayout(tmp_path), settings, "10.1.2.3"))
     assert values["DAGMAN_MANAGER_JOB_APPEND_GETENV"] == "True"
     assert values["JOB_DEFAULT_LEASE_DURATION"] == "300"

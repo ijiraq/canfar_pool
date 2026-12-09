@@ -27,10 +27,7 @@ def test_slug_is_stable_and_short():
 
 def test_settings_round_trip(tmp_path: Path):
     layout = PoolLayout(tmp_path)
-    settings = Settings(user="alice")
-    settings.enable_image("img:1", 20)
-    settings.enable_image("img:2", 5)
-    assert settings.default_image == "img:1"
+    settings = Settings(service_user="alice", default_image="img:1", default_max_workers=20)
     layout.save_settings(settings)
     loaded = layout.load_settings()
     assert loaded == settings
@@ -57,11 +54,19 @@ def test_head_addr(tmp_path: Path):
     assert layout.read_head_addr() is None
 
 
-def test_pool4_differs_by_path(tmp_path: Path):
+def test_head_local_is_under_pool_tree(tmp_path: Path):
     a = PoolLayout(tmp_path / "a")
     b = PoolLayout(tmp_path / "b")
-    assert a.pool4 != b.pool4
-    assert a.session_prefix.startswith("cfp-")
+    assert a.head_local == a.root / "run" / "head"
+    assert b.head_local == b.root / "run" / "head"
+    assert a.head_local != b.head_local
+
+
+def test_session_prefix_is_owner_scoped(tmp_path: Path):
+    layout = PoolLayout(tmp_path)
+    assert layout.session_prefix("alice").startswith("cfs-")
+    assert "alice"[:8] in layout.session_prefix("alice")
+    assert layout.session_prefix("alice") != layout.session_prefix("bob")
 
 
 class _Recorder:
@@ -75,16 +80,17 @@ class _Recorder:
 
 def test_launcher_names_and_command(tmp_path: Path):
     layout = PoolLayout(tmp_path)
-    settings = Settings(user="alice", default_image="img:1", images={"img:1": 10}, release_dir=str(tmp_path))
+    settings = Settings(service_user="alice", default_image="img:1", release_dir=str(tmp_path))
     client = _Recorder()
-    launcher = Launcher(layout, settings, client)
+    launcher = Launcher(layout, settings, client, owner="alice")
     base, ids = launcher.launch("img:1", Flavour(2, 8), 3)
     other, _ = launcher.launch("img:1", Flavour(2, 8), 1)
     assert base != other
     assert len(ids) == 3
     first, second = client.calls
     assert first["name"] == base and second["name"] == other + "-1"
-    assert Flavour.in_session_name(first["name"] + "-2", layout.session_prefix) == Flavour(2, 8)
+    prefix = layout.session_prefix("alice")
+    assert Flavour.in_session_name(first["name"] + "-2", prefix) == Flavour(2, 8)
     assert first["image"] == "img:1" and first["cmd"] == "bash"
     assert first["args"] == f"{layout.startd_script(settings)} {tmp_path}"
     assert first["env"]["CANFAR_POOL_BASE"] == base
@@ -115,6 +121,16 @@ def test_probe_reports_open_refused_and_greeting():
     finally:
         listener.close()
     assert probe.try_connect("127.0.0.1", port, timeout=2)["outcome"] == "refused"
+
+
+def test_probe_tcp_open():
+    listener = probe._Listener(0)
+    port = listener.sock.getsockname()[1]
+    try:
+        assert probe.tcp_open("127.0.0.1", port)
+    finally:
+        listener.close()
+    assert not probe.tcp_open("127.0.0.1", port, timeout=0.5)
 
 
 def test_probe_worker_role(tmp_path: Path):

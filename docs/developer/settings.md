@@ -1,46 +1,49 @@
 # Settings (`etc/pool.json`)
 
-Edit the file and wait for the next scheduler poll for image caps (the
-scheduler reloads on mtime change). Head/worker Condor knobs that are
-baked into `condor_config.*` need `canfar-pool stop` / `start` (or a new
-worker session) to take effect.
+Edit the file and wait for the next scheduler poll for caps (the scheduler
+reloads on mtime change). Head/worker Condor knobs baked into
+`condor_config.*` need `canfar-pool stop` / `start` (or a new worker) to
+take effect.
+
+If only legacy `etc/server.json` exists, it is loaded; the next save
+writes `etc/pool.json`.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `user` | login name | Pool identity user |
-| `default_image` | first enabled | Job transform fills `CanfarImage` when missing |
-| `images` | `{}` | Map of image reference → `max_workers` |
+| `domain` | `canfar-shared` | Condor TRUST/UID/FILESYSTEM domain |
+| `service_user` | login name | Account that runs `condor_master` |
+| `default_image` | `""` | Job transform fills `CanfarImage` when missing |
+| `default_max_workers` | `20` | Cap when auto-enabling a new image for a user |
 | `port` | `9618` | Shared port on the head |
-| `condor_version` | `24.0.21` | Expected HTCondor version in the shared install |
+| `condor_version` | `24.0.21` | HTCondor version when downloading into the prefix |
 | `poll_interval` | `30` | Seconds between scheduler polls |
-| `max_new_per_cycle` | `64` | Max new sessions per (image, flavour) per poll |
-| `create_batch` | `16` | Max replicas per Skaha create |
-| `create_concurrency` | `4` | Parallel create requests |
-| `create_cooldown` | `300` | Seconds to pause a demand after create failure |
-| `register_timeout` | `900` | Delete Running sessions with no slot |
+| `max_new_per_cycle` | `20` | Max new sessions per (owner, image, flavour) per poll |
+| `create_concurrency` | `4` | Parallel Skaha create requests |
+| `register_timeout` | `600` | Delete Running sessions with no slot |
 | `noclaim_shutdown` | `600` | Unclaimed worker exit timeout |
-| `max_cores` / `max_ram_gb` | `16` / `192` | Largest flavour the scheduler will request |
-| `memory_margin` | `0.05` | Fraction kept free by memguard (≥ 256 MB) |
+| `max_cores` / `max_ram_gb` | `32` / `192` | Largest flavour the scheduler will request |
+| `memory_margin` | `0.05` | Fraction kept free by memguard |
 | `job_lease` | `300` | Seconds before a vanished worker's job is requeued |
 | `max_job_starts` | `10` | Hold jobs started more times than this |
 | `use_ccb` | `true` | Workers register via CCB |
 | `http_timeout` | `120` | Skaha HTTP timeout |
 | `registry_url` | CANFAR resource-caps | IVOA registry file |
 | `skaha_uri` | `ivo://cadc.nrc.ca/skaha` | Registry URI of Skaha |
-| `certificate` | `~/.ssl/cadcproxy.pem` | Proxy passed to every canfar Session |
-| `release_dir` | set at first start | Pinned shared release path |
+| `token_ttl` | 7 days | Hint for Condor token lifetime |
+| `hold_on_expired_token` | `true` | Hold idle jobs when PEM missing/expired |
+| `ops_group` | `canfar-pool-ops` | Group for sticky registrations parent |
+| `submitters_group` | `skaha-users` | Group allowed to create registration dirs |
+| `release_dir` | set at first init | Pinned shared release path |
+
+Per-user image caps: `var/user-caps/<user>.json` (not in `pool.json`).
 
 Example:
 
 ```json
 {
-  "user": "alice",
+  "service_user": "jkavelaars",
   "default_image": "images.canfar.net/lsst/sciplat-lab:20261107",
-  "images": {
-    "images.canfar.net/lsst/sciplat-lab:20261107": 200,
-    "images.canfar.net/skaha/astroml:latest": 20
-  },
-  "max_new_per_cycle": 64,
-  "noclaim_shutdown": 300
+  "default_max_workers": 20,
+  "max_new_per_cycle": 20
 }
 ```

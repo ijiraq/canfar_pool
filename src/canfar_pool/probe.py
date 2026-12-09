@@ -23,7 +23,16 @@ import time
 from pathlib import Path
 from typing import Any
 
-__all__ = ["local_ip", "pick_listen_port", "run_head", "run_worker", "try_connect"]
+__all__ = ["local_ip", "pick_listen_port", "run_head", "run_worker", "tcp_open", "try_connect"]
+
+
+def tcp_open(host: str, port: int, timeout: float = 2.0) -> bool:
+    """Return True if a TCP connect to ``host:port`` succeeds."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 GREETING = b"canfar-pool-probe-ok\n"
 DEFAULT_PORT = 9618

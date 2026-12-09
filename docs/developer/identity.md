@@ -1,32 +1,37 @@
-# Identity and privilege
+# Identity and credentials
 
-## Today (per-user pool)
+## Condor identity
 
-A Skaha headless session runs as the uid of the user whose certificate
-created it. The unprivileged HTCondor startd inside that session can only
-run jobs as that same user. Therefore:
+Every submitter and daemon authenticates in the Condor trust domain
+`canfar-shared` (configurable via `Settings.domain`).
 
-- The head, scheduler and workers all run as the submitting user.
-- No setuid helper and no ID mapping are required.
-- The worker `START` expression also requires
-  `TARGET.Owner == MY.CanfarOwner`, so a job submitted as another user
-  (if that were possible in this pool) would not match.
+| Actor | Condor identity | How it is obtained |
+| --- | --- | --- |
+| Head daemons | `$service_user@domain` | Minted at `init` into `secrets/tokens.d/service.token` |
+| Submitter | `$USER@domain` | Scheduler mints after `register`; client copies into `~/.condor/tokens.d` via `env` |
+| Worker startd | same as job Owner | Per-session token / FS on the worker |
 
-FS + IDTOKENS authentication binds every Condor daemon and tool to
-`user@canfar-pool-<user>`.
+`canfar-pool register` always uses the login name. There is no flag that
+chooses a different Condor identity.
 
-## Roadmap: central multi-user service
+## CADC / Skaha certificate
 
-A Condor service outside the science containers (analogous to Skaha
-itself) would need:
+Skaha session create needs a valid CADC proxy PEM. Submitters run:
 
-1. **Delegated credentials** so the service can create Skaha sessions on
-   behalf of each user (or a per-user agent that holds the user's proxy).
-2. **Submit-side isolation**: either a schedd per user, or a privileged
-   schedd that maps jobs to the correct unix uid — which conflicts with
-   the preference that no client component run privileged.
-3. **Image still on the job** (`CanfarImage`), which is already the
-   submit interface used here and accepted by BPS via `+CanfarImage`.
+```bash
+canfar-pool register
+```
 
-That service is out of scope for this package; the per-user pool is the
-stepping stone that keeps the same job attributes.
+which copies `~/.ssl/cadcproxy.pem` into
+`$CANFAR_POOL_DIR/var/registrations/$USER/cadcproxy.pem`. The registrations
+parent is sticky (`1770`) so each user owns their subdirectory. The
+scheduler holds that owner's idle jobs if the PEM is missing or expired.
+
+## Operator vs submitter
+
+| Role | Commands | Holds |
+| --- | --- | --- |
+| Operator | `init`, `start`, `stop`, `restart`, `status` | Pool signing key, service token |
+| Submitter | `register`, `env`, `status` (read-only) | Own PEM under `var/registrations/$USER` |
+
+Details of the schedd and launcher loop: [architecture.md](architecture.md).

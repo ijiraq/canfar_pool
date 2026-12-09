@@ -56,7 +56,7 @@ class Flavour:
         """Find the flavour in a worker session name.
 
         Worker sessions are named
-        ``cfp-<pool4>-<slug>-c<cores>-m<ramGB>-<batch>-<n>``.
+        ``cfs-<owner>-<slug>-c<cores>-m<ramGB>-<batch>-<n>``.
         """
         body = session_name[len(prefix) :] if prefix and session_name.startswith(prefix) else session_name
         match = _NAME.search(body)

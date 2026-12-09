@@ -12,6 +12,9 @@
 set -euo pipefail
 
 PREFIX=${1:?usage: tools/build_release.sh PREFIX}
+# Trailing slashes make RELEASE contain "//"; readlink -f collapses them and
+# the bundled-interpreter prefix check then fails spuriously.
+PREFIX=${PREFIX%/}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 VERSION=$(python3 -c "import pathlib,re; t=pathlib.Path('$ROOT/pyproject.toml').read_text(); print(re.search(r'^version = \"([^\"]+)\"', t, re.M).group(1))")
 CONDOR_VERSION=$(python3 -c "from pathlib import Path; import re, sys; sys.path.insert(0,'$ROOT/src'); from canfar_pool.layout import Settings; print(Settings.condor_version)")
@@ -30,10 +33,28 @@ if ! command -v uv >/dev/null 2>&1; then
   exit 1
 fi
 UV_PYTHON_INSTALL_DIR="$RELEASE/python-uv" uv python install 3.13
-PY=$(UV_PYTHON_INSTALL_DIR="$RELEASE/python-uv" uv python find 3.13)
-# Copy/link a stable interpreter path into the release.
+# Never use the session/image interpreter (e.g. LSST stack). Other users' pods
+# may not have that path; the share install must be self-contained.
+PY=$(
+  find "$RELEASE/python-uv" -path '*/bin/python3' \( -type f -o -type l \) 2>/dev/null \
+    | sort -V | tail -1
+)
+if [ -z "$PY" ] || [ ! -x "$PY" ]; then
+  echo "uv did not install a managed python3 under $RELEASE/python-uv" >&2
+  exit 1
+fi
+PY=$(readlink -f "$PY")
+# Compare against a canonicalized release dir (readlink collapses "//" etc.).
+case "$PY" in
+  "$(readlink -f "$RELEASE")/python-uv"/*) ;;
+  *)
+    echo "refusing non-bundled interpreter for venv: $PY" >&2
+    exit 1
+    ;;
+esac
 mkdir -p "$RELEASE/python/bin"
-# uv's find returns a path we can use; keep a venv based on it.
+ln -sfn "$PY" "$RELEASE/python/bin/python"
+ln -sfn "$PY" "$RELEASE/python/bin/python3"
 "$PY" -m venv "$RELEASE/venv"
 # shellcheck disable=SC1091
 source "$RELEASE/venv/bin/activate"

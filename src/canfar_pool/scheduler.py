@@ -1,15 +1,8 @@
-"""The scheduler loop: launch worker sessions for idle jobs.
+"""Multi-tenant scheduler for the shared canfar-condor server.
 
-This is cloudscheduler's ``csmain`` reduced to one user and one cloud.
-Each poll it compares, per image and session size, the idle jobs against
-the workers that could take them, and asks Skaha for the difference.
-Workers retire themselves when they find no work, so there is no
-scale-down decision to make here; the loop only removes sessions that
-started but never joined the pool.
-
-``etc/pool.json`` is reloaded whenever its mtime changes, so enabling an
-image or changing a cap applies on the next poll without restarting the
-head.
+Polls the shared schedd, groups idle demand by ``(Owner, image, flavour)``,
+auto-enables images, launches via each owner's registered ``cadcproxy.pem``,
+and holds idle jobs when that certificate is missing or expired.
 """
 
 from __future__ import annotations
@@ -26,31 +19,23 @@ from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import Executor, ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .auth import certificate_expiry
-from .flavour import Demand, Flavour
-from .head import ensure_endpoint
+from .flavour import Flavour
 from .image import slug
 from .launcher import Launcher
 from .layout import PoolLayout, Settings, pool_dir_from_env
-from .poller import CondorPoller, Poller, PoolState
+from .poller import OwnedDemand, CondorPoller, PoolState, hold_owner_idle_jobs
 from .skaha import SessionClient, SkahaClient
+from .token_store import RegisteredCredential, TokenStore
 
 __all__ = ["Scheduler", "main"]
 
 _LOG = logging.getLogger(__name__)
-
 _ALIVE = ("Pending", "Running")
-
-# How long a session that Skaha accepted may be missing from the session
-# listing before it is taken to be gone.
 _LISTING_GRACE = 120.0
-
-# Warn when the credential that launches sessions has less than this left.
-_CERT_WARNING = 24 * 3600.0
+_CERT_WARN = 24 * 3600.0
 
 
 @dataclass(frozen=True)
@@ -58,98 +43,150 @@ class _Session:
     id: str
     name: str
     status: str
-    demand: Demand | None
+    owner: str
+    demand: OwnedDemand | None
 
 
 @dataclass(frozen=True)
 class _Accepted:
-    """A session a create request returned, not yet seen in the listing."""
-
-    demand: Demand
+    demand: OwnedDemand
     at: float
 
 
 class Scheduler:
-    """Keep enough worker sessions alive for the idle jobs."""
+    """Keep enough per-owner worker sessions for idle jobs on the shared schedd."""
 
     def __init__(
         self,
         layout: PoolLayout,
         settings: Settings,
-        poller: Poller,
-        client: SessionClient,
-        launcher: Launcher | None = None,
+        poller: CondorPoller,
+        token_store: TokenStore,
+        skaha_url: str,
         executor: Executor | None = None,
         clock: Callable[[], float] = time.time,
-        cert_expiry: Callable[[], datetime | None] | None = None,
+        client_factory: Callable[[Path, str], SessionClient] | None = None,
+        hold_jobs: Callable[[str, str], int] | None = None,
+        mint_condor_token: Callable[[str], Path] | None = None,
     ) -> None:
         self.layout = layout
         self.settings = settings
         self.poller = poller
-        self.client = client
-        self.launcher = launcher or Launcher(layout, settings, client)
+        self.token_store = token_store
+        self.skaha_url = skaha_url
         self.executor = executor or ThreadPoolExecutor(
-            max_workers=settings.create_concurrency, thread_name_prefix="canfar-create"
+            max_workers=settings.create_concurrency, thread_name_prefix="canfar-shared-create"
         )
         self.clock = clock
-        self.cert_expiry = cert_expiry or (lambda: certificate_expiry(settings.certificate))
-
+        self.client_factory = client_factory or self._default_client
+        self.hold_jobs = hold_jobs or hold_owner_idle_jobs
+        self.mint_condor_token = mint_condor_token or self._mint_condor_token
         self._lock = threading.Lock()
-        self._in_flight: Counter[Demand] = Counter()
+        self._in_flight: Counter[OwnedDemand] = Counter()
         self._accepted: dict[str, _Accepted] = {}
-        self._cooldown: dict[Demand, float] = {}
-        self._create_errors: dict[Demand, str] = {}
-        self._unregistered_since: dict[str, float] = {}
+        self._cooldown: dict[OwnedDemand, float] = {}
+        self._create_errors: dict[OwnedDemand, str] = {}
+        self._held_owners: set[str] = set()
         self._stop = threading.Event()
         self._settings_mtime = layout.settings_mtime()
         self.launched_total = 0
-        self.reaped_total = 0
         self.endpoint_problems: list[str] = []
+
+    def _default_client(self, certificate: Path, _owner: str) -> SessionClient:
+        return SkahaClient(
+            url=self.skaha_url, certificate=certificate, http_timeout=self.settings.http_timeout
+        )
+
+    def _mint_condor_token(self, user: str) -> Path:
+        """Mint ``user@domain`` only — identity is the registration directory name."""
+        from .ops import mint_user_condor_token
+
+        return mint_user_condor_token(self.layout, self.settings, user)
+
+    def _mint_pending_condor_tokens(self) -> list[str]:
+        """Create Condor IDTOKENS for registrations that have a certificate only."""
+        minted: list[str] = []
+        for user in self.token_store.users_needing_condor_token():
+            try:
+                path = self.mint_condor_token(user)
+                _LOG.info("minted Condor IDTOKEN for %s at %s", user, path)
+                minted.append(user)
+            except Exception as exc:  # noqa: BLE001
+                _LOG.error("cannot mint Condor IDTOKEN for %s: %s", user, exc)
+        return minted
 
     def _reload_settings(self) -> None:
         mtime = self.layout.settings_mtime()
         if mtime == self._settings_mtime:
             return
         try:
-            settings = self.layout.load_settings()
+            self.settings = self.layout.load_settings()
         except (OSError, ValueError) as exc:
-            _LOG.error("cannot reload %s: %s", self.layout.settings_file, exc)
+            _LOG.error("cannot reload server settings: %s", exc)
             return
-        _LOG.info(
-            "reloaded settings: %d image(s), default=%s",
-            len(settings.images),
-            settings.default_image or "(none)",
-        )
-        self.settings = settings
-        self.launcher.settings = settings
-        if hasattr(self.poller, "default_image"):
-            self.poller.default_image = settings.default_image  # type: ignore[attr-defined]
         self._settings_mtime = mtime
 
+    def _credential_for(self, owner: str) -> RegisteredCredential | None:
+        return self.token_store.get(owner)
+
+    def _ensure_image(self, owner: str, image: str) -> int:
+        caps = self.layout.load_user_caps(owner)
+        if image in caps:
+            return caps[image]
+        cap = self.settings.default_max_workers
+        self.layout.enable_user_image(owner, image, cap)
+        _LOG.info("auto-enabled image %s for %s (max_workers=%d)", image, owner, cap)
+        return cap
+
     def step(self) -> dict[str, Any]:
-        """Poll once, launch what is missing, and return the status written."""
         self._reload_settings()
         now = self.clock()
         problems = list(self.endpoint_problems)
-        problems += self._credential_problems(now)
+        minted = self._mint_pending_condor_tokens()
 
         try:
             state = self.poller.poll()
-        except Exception as exc:  # noqa: BLE001 - any failure means: do nothing
-            _LOG.error("cannot read the pool: %s", exc)
-            problems.append(f"cannot read the HTCondor pool: {exc}")
-            return self._write_status(now, {}, {}, 0, problems)
-
-        try:
-            sessions = self._list_sessions()
         except Exception as exc:  # noqa: BLE001
-            _LOG.error("cannot list Skaha sessions: %s", exc)
-            problems.append(f"cannot list Skaha sessions: {exc}")
-            return self._write_status(now, {}, {}, 0, problems)
+            _LOG.error("cannot read shared schedd: %s", exc)
+            problems.append(f"cannot read the HTCondor pool: {exc}")
+            return self._write_status(now, {}, 0, problems, minted=minted)
 
+        # Collect owners that need work.
+        owners = {d.owner for d in state.idle}
+        sessions_by_owner: dict[str, dict[str, _Session]] = {}
+        for owner in owners | set(self.token_store.list_users()):
+            cred = self._credential_for(owner)
+            if cred is None or cred.expired:
+                msg = (
+                    f"CADC certificate expired; re-register with `canfar-pool register`"
+                    if cred is not None
+                    else "no registered certificate; run `canfar-pool register`"
+                 )
+                if owner in owners:
+                    problems.append(f"{owner}: {msg}")
+                    if self.settings.hold_on_expired_token and owner not in self._held_owners:
+                        try:
+                            n = self.hold_jobs(owner, msg)
+                            _LOG.warning("held %d idle job(s) for %s: %s", n, owner, msg)
+                            self._held_owners.add(owner)
+                        except Exception as exc:  # noqa: BLE001
+                            problems.append(f"{owner}: cannot hold jobs: {exc}")
+                continue
+            self._held_owners.discard(owner)
+            left = cred.seconds_left(now)
+            if left < _CERT_WARN:
+                problems.append(f"{owner}: CADC certificate expires in {left / 3600:.1f} h")
+            try:
+                client = self.client_factory(cred.certificate, owner)
+                sessions_by_owner[owner] = self._list_sessions(client, owner)
+            except Exception as exc:  # noqa: BLE001
+                _LOG.error("cannot list sessions for %s: %s", owner, exc)
+                problems.append(f"{owner}: cannot list Skaha sessions: {exc}")
         with self._lock:
             for sid in list(self._accepted):
-                if sid in sessions or now - self._accepted[sid].at > _LISTING_GRACE:
+                owner = self._accepted[sid].demand.owner
+                bag = sessions_by_owner.get(owner, {})
+                if sid in bag or now - self._accepted[sid].at > _LISTING_GRACE:
                     del self._accepted[sid]
             accepted = dict(self._accepted)
             in_flight = Counter(self._in_flight)
@@ -159,299 +196,213 @@ class Scheduler:
             cooling = dict(self._cooldown)
             problems += [f"{d.key}: {msg}" for d, msg in sorted(self._create_errors.items())]
 
+        rows: dict[str, dict[str, int]] = {}
+        all_sessions = {sid: s for bag in sessions_by_owner.values() for sid, s in bag.items()}
+
+        # Occupancy by (owner, image).
+        by_owner_image: Counter[tuple[str, str]] = Counter()
+        for session in all_sessions.values():
+            if session.demand is not None:
+                by_owner_image[session.owner, session.demand.image] += 1
+        for entry in accepted.values():
+            by_owner_image[entry.demand.owner, entry.demand.image] += 1
+        for demand, count in in_flight.items():
+            by_owner_image[demand.owner, demand.image] += count
+
         registered_ids = {slot.session_id for slot in state.slots if slot.session_id}
         registered_names = {slot.worker for slot in state.slots if slot.worker}
 
-        def registered(session: _Session) -> bool:
-            return session.id in registered_ids or session.name in registered_names
-
-        starting: Counter[Demand] = Counter()
-        for session in sessions.values():
-            if session.demand is not None and not registered(session):
+        starting: Counter[OwnedDemand] = Counter()
+        for session in all_sessions.values():
+            if session.demand is None:
+                continue
+            if session.id not in registered_ids and session.name not in registered_names:
                 starting[session.demand] += 1
         for entry in accepted.values():
             starting[entry.demand] += 1
 
-        live_names = {session.name for session in sessions.values()}
-        slots: Counter[Demand] = Counter()
-        unclaimed: Counter[Demand] = Counter()
+        unclaimed: Counter[OwnedDemand] = Counter()
+        slots_c: Counter[OwnedDemand] = Counter()
+        live_names = {s.name for s in all_sessions.values()}
         for slot in state.slots:
-            demand = slot.demand
-            if demand is None:
+            owner = state.slot_owners.get(slot.name, "")
+            if not owner or slot.demand is None:
                 continue
-            if slot.session_id not in sessions and slot.worker not in live_names:
-                continue
-            slots[demand] += 1
-            unclaimed[demand] += slot.unclaimed
+            owned = OwnedDemand(owner, slot.demand.image, slot.demand.flavour)
+            if slot.session_id not in all_sessions and slot.worker not in live_names:
+                # Still count slots that belong to owners we could not list.
+                pass
+            slots_c[owned] += 1
+            if slot.unclaimed:
+                unclaimed[owned] += 1
 
-        # Per-image occupancy for caps.
-        by_image_sessions: Counter[str] = Counter()
-        for session in sessions.values():
-            if session.demand is not None:
-                by_image_sessions[session.demand.image] += 1
-        for entry in accepted.values():
-            by_image_sessions[entry.demand.image] += 1
-        for demand, count in in_flight.items():
-            by_image_sessions[demand.image] += count
-
-        rows: dict[str, dict[str, int]] = {}
-        image_rows: dict[str, dict[str, Any]] = {
-            image: {"max_workers": cap, "sessions": by_image_sessions[image], "launched": 0}
-            for image, cap in self.settings.images.items()
-        }
-        demands = set(state.idle) | set(starting) | set(slots) | set(in_flight)
+        demands = set(state.idle) | set(starting) | set(slots_c) | set(in_flight)
         for demand in sorted(demands):
             idle = state.idle[demand]
             need = idle - unclaimed[demand] - starting[demand] - in_flight[demand]
             launch = 0
-            enabled = demand.image in self.settings.images
-            cap = self.settings.images.get(demand.image, 0)
-            room = cap - by_image_sessions[demand.image]
-            if need > 0:
-                if not enabled:
+            cred = self._credential_for(demand.owner)
+            if need > 0 and cred is not None and not cred.expired:
+                if demand.flavour.cores > self.settings.max_cores or demand.flavour.ram_gb > self.settings.max_ram_gb:
                     problems.append(
-                        f"{idle} idle job(s) ask for image {demand.image!r}, "
-                        "which is not enabled; run `canfar-pool start <image> --max-workers N`"
-                    )
-                elif demand.flavour.cores > self.settings.max_cores or demand.flavour.ram_gb > self.settings.max_ram_gb:
-                    problems.append(
-                        f"{idle} idle job(s) ask for {demand.flavour.name}, larger than any session "
-                        f"(c{self.settings.max_cores}-m{self.settings.max_ram_gb}); they cannot run"
+                        f"{idle} idle job(s) for {demand.owner} ask for {demand.flavour.name}, "
+                        f"larger than c{self.settings.max_cores}-m{self.settings.max_ram_gb}"
                     )
                 elif demand not in cooling:
+                    cap = self._ensure_image(demand.owner, demand.image)
+                    room = cap - by_owner_image[demand.owner, demand.image]
                     launch = max(0, min(need, room, self.settings.max_new_per_cycle))
             if launch:
-                by_image_sessions[demand.image] += launch
-                image_rows.setdefault(
-                    demand.image, {"max_workers": cap, "sessions": by_image_sessions[demand.image], "launched": 0}
-                )
-                image_rows[demand.image]["launched"] = image_rows[demand.image].get("launched", 0) + launch
-                image_rows[demand.image]["sessions"] = by_image_sessions[demand.image]
+                by_owner_image[demand.owner, demand.image] += launch
                 self._launch(demand, launch)
             rows[demand.key] = {
                 "idle": idle,
-                "slots": slots[demand],
+                "slots": slots_c[demand],
                 "unclaimed": unclaimed[demand],
                 "starting": starting[demand],
                 "in_flight": in_flight[demand],
                 "launched": launch,
             }
 
-        total = len(sessions) + len(accepted) + sum(in_flight.values())
-        problems += self._reap(now, sessions, registered)
-        return self._write_status(now, rows, image_rows, total, problems, state)
+        total = len(all_sessions) + len(accepted) + sum(in_flight.values())
+        return self._write_status(now, rows, total, problems, state, minted=minted)
 
-    def _credential_problems(self, now: float) -> list[str]:
-        expiry = self.cert_expiry()
-        if expiry is None:
-            return [f"no CADC certificate found at {self.settings.certificate}"]
-        left = expiry.timestamp() - now
-        if left <= 0:
-            return [f"the CADC certificate at {self.settings.certificate} has expired"]
-        if left < _CERT_WARNING:
-            return [f"the CADC certificate expires in {left / 3600:.1f} h"]
-        return []
+    def _list_sessions(self, client: SessionClient, owner: str) -> dict[str, _Session]:
+        prefix = self.layout.session_prefix(owner)
+        out: dict[str, _Session] = {}
+        for raw in client.list_headless():
+            sid = str(raw.get("id") or raw.get("sessionId") or "")
+            name = str(raw.get("name") or "")
+            status = str(raw.get("status") or "")
+            if not sid or not name.startswith(prefix):
+                continue
+            if status not in _ALIVE:
+                continue
+            flavour = Flavour.in_session_name(name, prefix)
+            image = self._image_from_name(owner, name)
+            demand = OwnedDemand(owner, image, flavour) if image and flavour else None
+            out[sid] = _Session(sid, name, status, owner, demand)
+        return out
 
-    def _image_from_name(self, name: str) -> str | None:
-        """Match a session name's slug against enabled images."""
-        prefix = self.layout.session_prefix
+    def _image_from_name(self, owner: str, name: str) -> str | None:
+        prefix = self.layout.session_prefix(owner)
         if not name.startswith(prefix):
             return None
         rest = name[len(prefix) :]
-        # Prefer longer slugs first so a prefix of another does not win.
-        candidates = sorted(self.settings.images, key=lambda img: len(slug(img)), reverse=True)
+        caps = self.layout.load_user_caps(owner)
+        candidates = sorted(caps, key=lambda img: len(slug(img)), reverse=True)
         for image in candidates:
             tag = slug(image)
             if rest.startswith(tag + "-"):
                 return image
-        # Fallback: 6-hex digest only (used when the name was truncated).
         for image in candidates:
             digest = slug(image).rsplit("-", 1)[-1]
             if rest.startswith(digest + "-"):
                 return image
         return None
 
-    def _list_sessions(self) -> dict[str, _Session]:
-        """Return this pool's live worker sessions, by id."""
-        prefix = self.layout.session_prefix
-        sessions: dict[str, _Session] = {}
-        for row in self.client.list_headless():
-            name = str(row.get("name", ""))
-            status = str(row.get("status", ""))
-            if not name.startswith(prefix) or status not in _ALIVE:
-                continue
-            sid = str(row.get("id", ""))
-            flavour = Flavour.in_session_name(name, prefix)
-            image = self._image_from_name(name)
-            demand = Demand(image, flavour) if image and flavour else None
-            sessions[sid] = _Session(sid, name, status, demand)
-        return sessions
-
-    def _launch(self, demand: Demand, count: int) -> None:
-        _LOG.info("%s: launching %d worker(s)", demand.key, count)
-        while count > 0:
-            batch = min(count, self.settings.create_batch)
-            count -= batch
-            with self._lock:
-                self._in_flight[demand] += batch
-            self.executor.submit(self._create_batch, demand, batch)
-
-    def _create_batch(self, demand: Demand, count: int) -> None:
-        ids: list[str] = []
-        error: str | None = None
-        try:
-            base, ids = self.launcher.launch(demand.image, demand.flavour, count)
-            _LOG.info("%s: created %d/%d session(s) with base %s", demand.key, len(ids), count, base)
-            if len(ids) < count:
-                error = f"Skaha accepted {len(ids)} of {count} sessions"
-        except Exception as exc:  # noqa: BLE001 - canfar raises many types
-            error = f"create failed: {exc}"
-            _LOG.error("%s: %s", demand.key, error)
-        now = self.clock()
+    def _launch(self, demand: OwnedDemand, count: int) -> None:
+        cred = self._credential_for(demand.owner)
+        if cred is None or cred.expired:
+            return
         with self._lock:
-            for sid in ids:
-                self._accepted[sid] = _Accepted(demand, now)
-            self._in_flight[demand] -= count
-            if self._in_flight[demand] <= 0:
-                del self._in_flight[demand]
-            self.launched_total += len(ids)
-            if error is not None:
-                self._cooldown[demand] = now + self.settings.create_cooldown
-                self._create_errors[demand] = error
+            self._in_flight[demand] += count
 
-    def _reap(
-        self, now: float, sessions: dict[str, _Session], registered: Callable[[_Session], bool]
-    ) -> list[str]:
-        overdue: list[str] = []
-        for sid, session in sessions.items():
-            if session.status != "Running" or registered(session):
-                self._unregistered_since.pop(sid, None)
-                continue
-            since = self._unregistered_since.setdefault(sid, now)
-            if now - since > self.settings.register_timeout:
-                overdue.append(sid)
-        for sid in [s for s in self._unregistered_since if s not in sessions]:
-            del self._unregistered_since[sid]
-        if not overdue:
-            return []
-        names = ", ".join(sessions[sid].name for sid in overdue)
-        _LOG.warning(
-            "deleting %d session(s) with no slot after %ds: %s",
-            len(overdue),
-            self.settings.register_timeout,
-            names,
-        )
-        try:
-            self.client.destroy(overdue)
-        except Exception as exc:  # noqa: BLE001
-            _LOG.error("cannot delete sessions: %s", exc)
-            return [f"cannot delete {len(overdue)} session(s) that never joined the pool: {exc}"]
-        for sid in overdue:
-            del self._unregistered_since[sid]
-        self.reaped_total += len(overdue)
-        return []
+        def _run() -> None:
+            try:
+                client = self.client_factory(cred.certificate, demand.owner)
+                launcher = Launcher(self.layout, self.settings, client, demand.owner)
+                _base, ids = launcher.launch(demand.image, demand.flavour, count)
+                with self._lock:
+                    self.launched_total += len(ids)
+                    for sid in ids:
+                        self._accepted[sid] = _Accepted(demand, self.clock())
+                    self._in_flight[demand] -= count
+                    if self._in_flight[demand] <= 0:
+                        del self._in_flight[demand]
+            except Exception as exc:  # noqa: BLE001
+                _LOG.error("launch failed for %s: %s", demand.key, exc)
+                with self._lock:
+                    self._in_flight[demand] -= count
+                    if self._in_flight[demand] <= 0:
+                        del self._in_flight[demand]
+                    self._create_errors[demand] = str(exc)
+                    self._cooldown[demand] = self.clock() + 60.0
+
+        self.executor.submit(_run)
 
     def _write_status(
         self,
         now: float,
         rows: dict[str, dict[str, int]],
-        images: dict[str, dict[str, Any]],
         sessions: int,
         problems: list[str],
         state: PoolState | None = None,
+        minted: list[str] | None = None,
     ) -> dict[str, Any]:
-        status: dict[str, Any] = {
+        status = {
+            "mode": "shared",
             "time": now,
-            "demands": rows,
-            "images": images,
             "sessions": sessions,
-            "running": state.running if state is not None else None,
-            "launched_total": self.launched_total,
-            "reaped_total": self.reaped_total,
+            "running_jobs": state.running if state else 0,
+            "demands": rows,
             "problems": problems,
+            "launched_total": self.launched_total,
+            "minted_condor": list(minted or []),
         }
+        tmp = self.layout.status_file.with_suffix(".json.tmp")
         try:
-            tmp = self.layout.status_file.with_suffix(".tmp")
             tmp.write_text(json.dumps(status, indent=2) + "\n")
             tmp.replace(self.layout.status_file)
         except OSError as exc:
-            _LOG.error("cannot write %s: %s", self.layout.status_file, exc)
+            _LOG.warning("cannot write status: %s", exc)
         return status
+
+    def run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.step()
+            except Exception:  # noqa: BLE001
+                _LOG.exception("scheduler step failed")
+            self._stop.wait(self.settings.poll_interval)
 
     def stop(self) -> None:
         self._stop.set()
 
-    def run(self) -> None:
-        _LOG.info(
-            "scheduler started: pool %s, images=%s, poll every %ds",
-            self.layout.pool4,
-            list(self.settings.images),
-            self.settings.poll_interval,
-        )
-        last_summary = ""
-        while not self._stop.is_set():
-            try:
-                status = self.step()
-            except Exception:  # noqa: BLE001 - one bad poll must not end the loop
-                _LOG.exception("poll failed")
-            else:
-                summary = "; ".join(
-                    f"{name} idle={row['idle']} slots={row['slots']} starting={row['starting']}"
-                    for name, row in sorted(status["demands"].items())
-                )
-                for problem in status["problems"]:
-                    summary += f"; PROBLEM {problem}"
-                if summary != last_summary:
-                    _LOG.info("%s", summary or "nothing queued, no workers")
-                    last_summary = summary
-            self._stop.wait(self.settings.poll_interval)
-        self.executor.shutdown(wait=False, cancel_futures=True)
-        _LOG.info("scheduler stopped")
-
-
-def _setup_logging(layout: PoolLayout, verbose: bool) -> None:
-    layout.head_log.mkdir(parents=True, exist_ok=True)
-    handler = logging.handlers.RotatingFileHandler(
-        layout.head_log / "SchedulerLog", maxBytes=20 * 1024 * 1024, backupCount=2
-    )
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%m/%d/%y %H:%M:%S"))
-    root = logging.getLogger()
-    root.setLevel(logging.DEBUG if verbose else logging.INFO)
-    root.addHandler(handler)
-    for noisy in ("httpx", "httpx2", "httpcore", "canfar"):
-        logging.getLogger(noisy).setLevel(logging.WARNING)
-
-
-def _build_client(layout: PoolLayout, settings: Settings) -> tuple[SkahaClient, list[str]]:
-    url, problems = ensure_endpoint(layout, settings)
-    return SkahaClient(url=url, certificate=settings.certificate, http_timeout=settings.http_timeout), problems
-
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Launch Skaha worker sessions for idle HTCondor jobs.")
-    parser.add_argument("--pool-dir", default=str(pool_dir_from_env()))
-    parser.add_argument("--once", action="store_true", help="poll once, print the status and exit")
+    parser = argparse.ArgumentParser(prog="canfar-pool-scheduler")
+    parser.add_argument(
+        "--pool-dir",
+        default=str(pool_dir_from_env()),
+        help="pool directory ($CANFAR_POOL_DIR)",
+    )
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args(argv)
-
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(levelname)s %(name)s: %(message)s",
+    )
     layout = PoolLayout(Path(args.pool_dir).resolve())
     settings = layout.load_settings()
-    _setup_logging(layout, args.verbose)
-    client, endpoint_problems = _build_client(layout, settings)
+    from .head import ensure_endpoint
+
+    url, problems = ensure_endpoint(layout, settings)
+    poller = CondorPoller(default_image=settings.default_image)
     scheduler = Scheduler(
         layout,
         settings,
-        CondorPoller(layout.pool4, settings.default_image),
-        client,
+        poller,
+        layout.token_store(),
+        skaha_url=url,
     )
-    scheduler.endpoint_problems = endpoint_problems
-    if args.once:
-        status = scheduler.step()
-        scheduler.executor.shutdown(wait=True)
-        print(json.dumps(status, indent=2))
-        return 0
-    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGQUIT):
-        signal.signal(signum, lambda *_: scheduler.stop())
+    scheduler.endpoint_problems = list(problems)
+
+    def _stop(*_args: object) -> None:
+        scheduler.stop()
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
     scheduler.run()
     return 0
 

@@ -89,13 +89,15 @@ def test_ensure_endpoint_falls_back_to_cache(tmp_path: Path, monkeypatch):
     from canfar_pool import head
 
     layout = PoolLayout(tmp_path)
-    settings = Settings(user="tester", default_image="img:1", images={"img:1": 1})
+    settings = Settings(service_user="tester", default_image="img:1")
     layout.save_endpoint("https://cached.example/skaha/v1", source="test")
 
     def boom(*_a, **_k):
-        raise head.RegistryError("registry down")
+        from canfar_pool.registry import RegistryError
 
-    monkeypatch.setattr(head, "resolve", boom)
+        raise RegistryError("registry down")
+
+    monkeypatch.setattr("canfar_pool.head.resolve", boom)
     url, problems = head.ensure_endpoint(layout, settings)
     assert url == "https://cached.example/skaha/v1"
     assert any("registry unavailable" in p for p in problems)

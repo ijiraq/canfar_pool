@@ -1,11 +1,6 @@
-"""Prepare the pool directory and run its head.
+"""Low-level Condor helpers used by ops and the CLI.
 
-The head runs in the session where the user submits.  ``prepare`` creates
-the signing key and pins the shared release; ``start`` resolves the Skaha
-endpoint, renders configuration for this pod's address, records it in
-``head.addr`` and starts ``condor_master``.  HTCondor binaries come from
-the shared install under ``CANFAR_POOL_PREFIX`` (populated by
-``tools/build_release.sh``).
+Pool lifecycle (prepare / start / stop / register) lives in ``ops``.
 """
 
 from __future__ import annotations
@@ -13,29 +8,21 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
-import secrets
-import signal
 import subprocess
 import tarfile
-import time
 import urllib.request
 from pathlib import Path
 
-from .condor_config import write_configs
 from .layout import PoolLayout, Settings
-from .probe import local_ip
 from .registry import RegistryError, resolve
 from .release import glibc_version, install_prefix, pick_condor_root, resolve_release_dir
 
 __all__ = [
     "PoolError",
     "condor_env",
+    "ensure_condor",
     "ensure_endpoint",
-    "master_pid",
-    "prepare",
     "run_tool",
-    "start",
-    "stop",
 ]
 
 _LOG = logging.getLogger(__name__)
@@ -143,9 +130,7 @@ def _fetch_and_unpack_condor(target: Path, version: str, platform: str) -> None:
     libexec_lib = src / "usr" / "libexec" / "lib"
     if (src / "usr" / "libexec" / "condor").is_dir() and not libexec_lib.exists():
         libexec_lib.symlink_to("../lib")
-    # Point target at the unpacked tree via rename/symlink of contents.
     if target.exists() and not target.is_symlink():
-        # Copy-by-symlink: replace empty dir with link to unpacked top.
         try:
             target.rmdir()
         except OSError:
@@ -199,173 +184,6 @@ def ensure_endpoint(layout: PoolLayout, settings: Settings) -> tuple[str, list[s
         raise PoolError(f"cannot resolve Skaha endpoint: {exc}") from exc
 
 
-def _make_signing_key(layout: PoolLayout) -> None:
-    for directory in (layout.secrets, layout.passwords, layout.tokens):
-        directory.mkdir(parents=True, exist_ok=True)
-        directory.chmod(0o700)
-    if layout.signing_key.exists():
-        return
-    fd = os.open(layout.signing_key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w") as handle:
-        handle.write(secrets.token_hex(32))
-
-
-def _make_token(layout: PoolLayout, settings: Settings) -> None:
-    if layout.token.exists():
-        return
-    proc = run_tool(layout, "condor_token_create", "-identity", settings.identity, "-key", "POOL", settings=settings)
-    token = proc.stdout.strip()
-    if not token:
-        raise PoolError("condor_token_create printed no token")
-    fd = os.open(layout.token, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w") as handle:
-        handle.write(token + "\n")
-
-
-def _make_dirs(layout: PoolLayout, settings: Settings) -> None:
-    local = layout.head_local(settings)
-    for directory in (
-        layout.etc,
-        layout.spool,
-        layout.head_log,
-        layout.worker_log,
-        local / "execute",
-        local / "lock",
-        local / "run",
-    ):
-        directory.mkdir(parents=True, exist_ok=True)
-
-
-def prepare(layout: PoolLayout, settings: Settings) -> Settings:
-    """Create pool directories, pin the release, and ensure Condor is present."""
-    layout.root.mkdir(parents=True, exist_ok=True)
-    if not settings.release_dir:
-        settings.release_dir = str(resolve_release_dir())
-    ensure_condor(settings)
-    layout.save_settings(settings)
-    _make_dirs(layout, settings)
-    _make_signing_key(layout)
-    write_configs(layout, settings, local_ip())
-    _make_token(layout, settings)
-    return settings
-
-
-def _pid_file(layout: PoolLayout, settings: Settings) -> Path:
-    return layout.head_local(settings) / "run" / "master.pid"
-
-
-def master_pid(layout: PoolLayout, settings: Settings) -> int | None:
-    """Return the pid of this session's ``condor_master``, if it is alive."""
-    try:
-        pid = int(_pid_file(layout, settings).read_text().split()[0])
-    except (OSError, ValueError, IndexError):
-        return None
-    try:
-        os.kill(pid, 0)
-        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
-    except OSError:
-        return None
-    return pid if b"condor_master" in cmdline else None
-
-
 def _head_answers(layout: PoolLayout, settings: Settings) -> bool:
     proc = run_tool(layout, "condor_status", "-schedd", "-af", "Name", settings=settings, check=False, timeout=30)
     return proc.returncode == 0 and bool(proc.stdout.strip())
-
-
-def start(
-    layout: PoolLayout,
-    settings: Settings | None = None,
-    wait: float = 90.0,
-    scheduler: bool = True,
-) -> tuple[str, int]:
-    """Start the head in this session; return its address."""
-    settings = settings or layout.load_settings()
-    if not settings.default_image or not settings.images:
-        raise PoolError("no image enabled; pass an image to `canfar-pool start`")
-    if not settings.release_dir:
-        settings.release_dir = str(resolve_release_dir())
-    try:
-        condor = ensure_condor(settings)
-    except (PoolError, FileNotFoundError, OSError) as exc:
-        raise PoolError(f"HTCondor is not available: {exc}") from exc
-    if not (condor / "sbin" / "condor_master").exists():
-        raise PoolError(f"condor_master not found under {condor}")
-    if not layout.signing_key.exists():
-        prepare(layout, settings)
-        settings = layout.load_settings()
-    if (pid := master_pid(layout, settings)) is not None:
-        raise PoolError(f"condor_master is already running in this session (pid {pid})")
-
-    ensure_endpoint(layout, settings)
-    layout.save_settings(settings)
-
-    ip = local_ip()
-    _make_dirs(layout, settings)
-    write_configs(layout, settings, ip, scheduler)
-    _make_token(layout, settings)
-
-    proc = subprocess.run(
-        [str(condor / "sbin" / "condor_master"), "-pidfile", str(_pid_file(layout, settings))],
-        env=condor_env(layout, settings),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        timeout=60,
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise PoolError(f"condor_master exited with {proc.returncode}; see {layout.head_log}/MasterLog")
-
-    deadline = time.monotonic() + wait
-    while time.monotonic() < deadline:
-        if _head_answers(layout, settings):
-            break
-        time.sleep(3)
-    else:
-        if (pid := master_pid(layout, settings)) is not None:
-            os.kill(pid, signal.SIGTERM)
-        raise PoolError(
-            f"no schedd in the collector after {wait:.0f}s; master stopped, see the logs in {layout.head_log}"
-        )
-
-    tmp = layout.head_addr.with_suffix(".tmp")
-    tmp.write_text(f"{ip}:{settings.port}\n")
-    tmp.replace(layout.head_addr)
-    try:
-        from .pools import register
-
-        register(layout, settings, state="running_here")
-    except OSError as exc:
-        _LOG.warning("could not update pool registry: %s", exc)
-    return ip, settings.port
-
-
-def stop(layout: PoolLayout, wait: float = 120.0) -> bool:
-    """Stop the head's daemons; return whether a master was running."""
-    settings = layout.load_settings()
-    pid = master_pid(layout, settings)
-    if pid is None:
-        try:
-            from .pools import mark_stopped
-
-            mark_stopped(layout, settings)
-        except OSError:
-            pass
-        return False
-    proc = run_tool(layout, "condor_off", "-fast", "-master", settings=settings, check=False, timeout=60)
-    if proc.returncode != 0:
-        _LOG.warning("condor_off failed (%s); sending SIGQUIT to %d", proc.stderr.strip(), pid)
-        os.kill(pid, signal.SIGQUIT)
-    deadline = time.monotonic() + wait
-    while time.monotonic() < deadline:
-        if master_pid(layout, settings) is None:
-            try:
-                from .pools import mark_stopped
-
-                mark_stopped(layout, settings)
-            except OSError as exc:
-                _LOG.warning("could not update pool registry: %s", exc)
-            return True
-        time.sleep(2)
-    raise PoolError(f"condor_master (pid {pid}) still running after {wait:.0f}s")

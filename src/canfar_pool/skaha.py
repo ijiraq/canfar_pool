@@ -81,8 +81,11 @@ class SkahaClient:
     ----------
     url : `str`
         Skaha client base URL (no trailing ``/session``), from the registry.
-    certificate : `str` or `Path`
-        Path of the X.509 proxy passed on every request.
+    certificate : `str` or `Path` or `None`
+        Path of the X.509 proxy passed on every request.  Ignored when
+        ``token`` is set (shared server mode).
+    token : `str` or `None`
+        Skaha bearer token.  Takes precedence over ``certificate``.
     http_timeout : `int`
         Seconds before a request to Skaha is abandoned.  Session creates on
         a busy server need more than the library default of 30.
@@ -93,18 +96,24 @@ class SkahaClient:
     def __init__(
         self,
         url: str,
-        certificate: str | Path,
+        certificate: str | Path | None = None,
         http_timeout: int = 120,
         retries: int = 3,
+        token: str | None = None,
     ) -> None:
         self.url = url
-        self.certificate = str(Path(certificate).expanduser())
+        self.token = token.strip() if token else None
+        self.certificate = str(Path(certificate).expanduser()) if certificate and not self.token else None
+        if not self.token and not self.certificate:
+            raise ValueError("SkahaClient requires certificate= or token=")
         self.http_timeout = http_timeout
         self.retries = retries
 
     def _session(self) -> Any:
         from canfar.sessions import Session
 
+        if self.token:
+            return Session(token=self.token, url=self.url, timeout=self.http_timeout)
         return Session(certificate=self.certificate, url=self.url, timeout=self.http_timeout)
 
     def create(

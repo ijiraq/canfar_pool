@@ -26,6 +26,10 @@ release_dir=${CANFAR_POOL_RELEASE:-}
 if [ -z "$release_dir" ] && [ -f "$POOL_DIR/etc/pool.json" ]; then
   release_dir=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('release_dir',''))" "$POOL_DIR/etc/pool.json" 2>/dev/null || true)
 fi
+# Shared canfar-condor server tree uses etc/server.json instead of pool.json.
+if [ -z "$release_dir" ] && [ -f "$POOL_DIR/etc/server.json" ]; then
+  release_dir=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('release_dir',''))" "$POOL_DIR/etc/server.json" 2>/dev/null || true)
+fi
 # Published layout: PREFIX/{releases/<ver>,condor/{deb13,el8}}.
 prefix=${CANFAR_POOL_PREFIX:-}
 if [ -z "$prefix" ] && [ -n "$release_dir" ]; then
