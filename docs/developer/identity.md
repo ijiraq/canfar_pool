@@ -45,6 +45,18 @@ If `env` warns that there is no Condor IDTOKEN yet, the registration PEM
 is present but the scheduler has not written `var/idtokens/$USER@$domain`.
 That mint is ops-side only (needs the POOL signing key under `secrets/`).
 
+### Collector authentication and file modes
+
+On the head, the service account must own the POOL signing key and
+daemon tokens under `secrets/`. Keep the directories at mode `0700`
+and these files at mode `0600`. HTCondor rejects credentials that are
+readable by other users. Pool startup corrects the modes of existing
+service-owned files, preserving the key and token contents.
+
+If a worker's `StartLog` reports `read_secure_file` and `100644`,
+correct the modes on the named files as the service account and check
+`condor_status` after the next collector retry.
+
 ### Ops check when mint is stuck
 
 `scheduler_status.json` records who still needs a token and any mint

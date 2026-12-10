@@ -25,7 +25,7 @@ from canfar_pool.condor_config import (
 )
 from canfar_pool.flavour import Flavour
 from canfar_pool.layout import PoolLayout, Settings, pool_dir_from_env
-from canfar_pool.ops import register_user
+from canfar_pool.ops import prepare, register_user
 from canfar_pool.poller import OwnedDemand, PoolState, Slot, owned_job_demand
 from canfar_pool.priorities import DEFAULT_EFFECTIVE_PRIORITY, priority_of
 from canfar_pool.scheduler import Scheduler
@@ -182,6 +182,31 @@ def test_ops_dir_acl_is_read_write(tmp_path: Path):
     store = TokenStore(tmp_path / "registrations", ops_user="nobody")
     # Named-user entry must be rwx so a non-owner ops process can mint tokens.
     assert any(s.endswith(":rwx") for s in store._ops_dir_acl())
+
+
+def test_prepare_repairs_existing_condor_credential_modes(tmp_path, monkeypatch):
+    layout = PoolLayout(tmp_path / "pool")
+    credentials = {
+        layout.signing_key: b"original-key",
+        layout.service_token: b"original-service-token",
+        layout.tokens / "pool.token": b"original-pool-token",
+    }
+    for path, contents in credentials.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(contents)
+        path.chmod(0o644)
+    for directory in (layout.secrets, layout.passwords, layout.tokens):
+        directory.chmod(0o755)
+
+    monkeypatch.setattr("canfar_pool.ops.ensure_condor", lambda settings: tmp_path)
+    monkeypatch.setattr("canfar_pool.ops.local_ip", lambda: "127.0.0.1")
+    prepare(layout, Settings(release_dir=str(tmp_path)))
+
+    for path, contents in credentials.items():
+        assert path.read_bytes() == contents
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    for directory in (layout.secrets, layout.passwords, layout.tokens):
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700
 
 
 def test_register_user_copies_home_pem(tmp_path: Path, monkeypatch):

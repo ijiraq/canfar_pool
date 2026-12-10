@@ -7,8 +7,10 @@ import logging
 import os
 import secrets
 import signal
+import stat
 import subprocess
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from .auth import default_certificate
@@ -71,17 +73,36 @@ def _make_dirs(layout: PoolLayout, settings: Settings) -> None:
     )
 
 
-def _make_signing_key(layout: PoolLayout) -> None:
-    # secrets/ stays 0700 — signing key and daemon tokens are not for submitters.
-    # Client IDTOKENs live in var/idtokens/ (see TokenStore.ensure_token_dir).
-    for directory in (layout.secrets, layout.passwords, layout.tokens):
-        directory.mkdir(parents=True, exist_ok=True)
-        directory.chmod(0o700)
-    if layout.signing_key.exists():
-        return
-    fd = os.open(layout.signing_key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w") as handle:
-        handle.write(secrets.token_hex(32))
+def _restrict_credential_mode(path: Path, mode: int, is_expected_type: Callable[[int], bool]) -> None:
+    metadata = path.lstat()
+    if not is_expected_type(metadata.st_mode) or metadata.st_uid != os.geteuid():
+        raise PoolError(f"{path} must be owned by the pool service account and have the expected file type")
+    if stat.S_IMODE(metadata.st_mode) != mode:
+        path.chmod(mode, follow_symlinks=False)
+
+
+def _prepare_head_credentials(layout: PoolLayout) -> None:
+    """Keep the pool signing key and daemon tokens readable only by the service account."""
+    try:
+        # Submitter IDTOKENS are stored separately under var/idtokens.
+        for directory in (layout.secrets, layout.passwords, layout.tokens):
+            directory.mkdir(mode=0o700, exist_ok=True)
+            _restrict_credential_mode(directory, 0o700, stat.S_ISDIR)
+
+        try:
+            fd = os.open(layout.signing_key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            with os.fdopen(fd, "w") as handle:
+                handle.write(secrets.token_hex(32))
+        _restrict_credential_mode(layout.signing_key, 0o600, stat.S_ISREG)
+
+        for token in layout.tokens.iterdir():
+            if not token.name.startswith("."):
+                _restrict_credential_mode(token, 0o600, stat.S_ISREG)
+    except OSError as exc:
+        raise PoolError(f"cannot prepare private HTCondor credentials: {exc}") from exc
 
 
 def prepare(layout: PoolLayout, settings: Settings) -> Settings:
@@ -92,7 +113,7 @@ def prepare(layout: PoolLayout, settings: Settings) -> Settings:
     ensure_condor(settings)
     layout.save_settings(settings)
     _make_dirs(layout, settings)
-    _make_signing_key(layout)
+    _prepare_head_credentials(layout)
     layout.token_store(settings).ensure_token_dir()
     write_configs(layout, settings, local_ip(), scheduler=True)
     if not layout.service_token.exists():
@@ -203,6 +224,7 @@ def start(
         raise PoolError(f"condor_master is already running on this host (pid {pid})")
     refuse_if_held_elsewhere(layout)
 
+    _prepare_head_credentials(layout)
     ensure_endpoint(layout, settings)
     layout.save_settings(settings)
     _make_dirs(layout, settings)

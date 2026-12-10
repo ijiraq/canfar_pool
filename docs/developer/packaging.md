@@ -29,8 +29,10 @@ cd /arc/home/jkavelaars/Develop/canfar_cloud_scheduler/canfar_pool
 ```
 
 Requires `uv` (standalone CPython), network access to PyPI and the
-HTCondor CDN, and write access to the prefix. The tree is made
-world-readable (`chmod -R a+rX`).
+HTCondor CDN, and write access to the prefix. Use a release prefix
+separate from the live pool directory. Released binaries and scripts
+are readable by workers. The pool's signing key and daemon tokens
+remain private to the service account.
 
 ## Migrating from skaha-pool
 

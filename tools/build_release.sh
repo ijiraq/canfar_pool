@@ -15,6 +15,11 @@ PREFIX=${1:?usage: tools/build_release.sh PREFIX}
 # Trailing slashes make RELEASE contain "//"; readlink -f collapses them and
 # the bundled-interpreter prefix check then fails spuriously.
 PREFIX=${PREFIX%/}
+if [ -f "$PREFIX/etc/pool.json" ] || [ -f "$PREFIX/etc/server.json" ] ||
+   [ -e "$PREFIX/secrets/passwords.d/POOL" ]; then
+  echo "choose a release prefix separate from the live pool directory: $PREFIX" >&2
+  exit 1
+fi
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 VERSION=$(python3 -c "import pathlib,re; t=pathlib.Path('$ROOT/pyproject.toml').read_text(); print(re.search(r'^version = \"([^\"]+)\"', t, re.M).group(1))")
 CONDOR_VERSION=$(python3 -c "from pathlib import Path; import re, sys; sys.path.insert(0,'$ROOT/src'); from canfar_pool.layout import Settings; print(Settings.condor_version)")
@@ -140,7 +145,8 @@ EOF
 chmod a+x "$PREFIX/bin/canfar-pool"
 
 ln -sfn "releases/$VERSION" "$PREFIX/current"
-chmod -R a+rX "$PREFIX"
+chmod a+rX "$PREFIX" "$PREFIX/bin" "$PREFIX/releases" "$PREFIX/condor"
+chmod -R a+rX "$RELEASE" "$PREFIX/condor/deb13" "$PREFIX/condor/el8"
 
 echo "installed $VERSION"
 echo "  wrapper: $PREFIX/bin/canfar-pool"
