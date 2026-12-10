@@ -1,54 +1,53 @@
 # Packaging and publishing
 
-## Shared install layout
+## Build a release
 
-```text
-/arc/share/jkavelaars/canfar-pool/
-  bin/canfar-pool          # clears PYTHONPATH/LD_LIBRARY_PATH; runs venv python
-  current -> releases/0.2.0
-  releases/0.2.0/
-    venv/                  # canfar, cryptography, pyvo, canfar_pool
-    libexec/               # startd.sh, scheduler.sh, memguard.py
-    docs/
-  condor/
-    deb13/                 # HTCondor 24.x for glibc ≥ 2.38
-    el8/                   # HTCondor for older glibc
-    current -> deb13|el8   # chosen on the build host; workers re-pick by glibc
-  var/pools/               # registry stamps written by start/restart/stop
-```
-
-A pool records `release_dir` (the resolved `releases/<version>` path) at
-start so publishing a new `current` never changes code under a running
-head or its workers.
-
-## Build
+From the checkout, run the build script with a dedicated install prefix.
 
 ```bash
-cd /arc/home/jkavelaars/Develop/canfar_cloud_scheduler/canfar_pool
 ./tools/build_release.sh /arc/share/jkavelaars/canfar-pool
 ```
 
-Requires `uv` (standalone CPython), network access to PyPI and the
-HTCondor CDN, and write access to the prefix. Use a release prefix
-separate from the live pool directory. Released binaries and scripts
-are readable by workers. The pool's signing key and daemon tokens
-remain private to the service account.
+The build needs `uv`, Python 3 for the build script, network access to PyPI
+and the HTCondor download server, and write access to the prefix. It
+bundles CPython and installs the package and its dependencies into a
+virtual environment. The build also copies the scripts and documentation
+and installs the HTCondor binaries.
 
-## Migrating from skaha-pool
+Use a new version or a fresh prefix when building for a live service.
+The build replaces the target version directory and the two HTCondor
+build directories within that prefix. Keep the prefix separate from the
+live pool directory and readable by submitters and workers.
 
-1. Drain or finish work on the old pool; `skaha-pool stop --workers`.
-2. Do not reuse the old pool directory: start a new one (default
-   `/arc/home/$USER/canfar-pool`) with `canfar-pool start IMAGE --max-workers N`.
-3. Point submit shells at `eval "$(canfar-pool env)"`.
-4. Leave `/arc/projects/NewHorizons/condor_pool` and the
-   `skaha_scheduler` checkout alone until that pool is fully retired.
+## Installed layout
 
-## Developer checkout
-
-```bash
-export PATH=/path/to/canfar_pool/bin:$PATH
-# or: PYTHONPATH=src python3 -m canfar_pool.cli …
+```text
+PREFIX/
+  bin/canfar-pool
+  current -> releases/<version>
+  releases/<version>/
+    python/                # Entry points to the bundled interpreter
+    python-uv/             # Bundled CPython
+    venv/                  # canfar-pool and its Python dependencies
+    libexec/               # startd.sh, scheduler.sh, memguard.py
+    docs/
+    VERSION
+  condor/
+    deb13/                 # HTCondor for glibc 2.38 or newer
+    el8/                   # HTCondor for older glibc
+    current -> deb13 or el8
 ```
 
-Without a published prefix, `start` will download HTCondor into
-`$CANFAR_POOL_PREFIX/condor/` or the release directory on first use.
+The wrapper runs the Python CLI from `current`. The pool records a
+`release_dir` so the running scheduler and new workers use the specified
+release. Condor binaries are picked according to the machine's glibc
+version. See the [Operator guide](../operator/README.md#use-a-new-release)
+for switching a running pool to a new release.
+
+## Use a checkout
+
+After [installing the development dependencies](README.md#run-the-tests),
+run `canfar-pool --help` or `./bin/canfar-pool --help` from the checkout.
+For a local developer pool, `init` or `start` can download HTCondor when
+it cannot find an installed build. Use a published release when workers
+will run in separate CANFAR sessions.

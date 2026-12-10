@@ -1,101 +1,113 @@
 # Architecture
 
-## Components
+## Head and workers
 
-```
-┌──────────────────────────── head host / session ─────────────────────────────┐
-│  condor_master ── SHARED_PORT / COLLECTOR / NEGOTIATOR / SCHEDD               │
-│       │                                                                       │
-│       └── CANFAR_POOL_SCHEDULER  (python -m canfar_pool.scheduler)            │
-│                 │  polls idle jobs + slots by (Owner, CanfarImage, flavour)   │
-│                 │  mints Condor IDTOKENS for new registrations                │
-│                 └── per-owner canfar (registered PEM) → create / destroy      │
-└───────────────────────────────│───────────────────────────────────────────────┘
-                                │ TCP (workers → head; CCB)
-┌───────────────────────────────▼───────────────────────────────────────────────┐
-│  Skaha headless session (worker), uid of the job Owner                        │
-│  libexec/startd.sh → memguard.py + condor_master (STARTD, one fixed slot)     │
-│  START: same CanfarImage, flavour, and CanfarOwner == Owner                   │
-└───────────────────────────────────────────────────────────────────────────────┘
-```
+The head runs a standard HTCondor collector, negotiator, and schedd under
+`condor_master`. It also runs `canfar_pool.scheduler`, which looks at the
+queue and asks Skaha to start headless sessions. The negotiator matches
+jobs to the slots those sessions advertise.
 
-Shared state lives in one pool directory (`$CANFAR_POOL_DIR`): configs
-(`etc/pool.json`, with read-fallback from legacy `etc/server.json`),
-signing key, spool, logs, `head.addr`, and sticky
-`var/registrations/<user>/`. HTCondor binaries and the Python package come
-from the published install (`CANFAR_POOL_PREFIX`). The head's LOCAL_DIR is
-`run/head` under the pool tree so a restart after a session death keeps
-layout conventions while spool stays on `/arc`.
+Each session runs under the job owner's CANFAR account.
+`libexec/startd.sh` sets up the worker's private scratch and IDTOKEN, starts
+the memory guard, and runs a foreground `condor_master` with one fixed
+Condor slot. The startd checks the job owner, image, and requested
+resources before accepting a job. Workers connect to the head's
+collector and use Condor Connection Brokering by default.
 
-Privacy is the path: `/arc/share/…` for a multi-user service, or a home
-directory for a private tree. There is no separate “personal mode” in code.
+The pool directory holds the generated Condor configuration, queue and
+spool, daemon logs, `head.addr`, and registration records. The head uses
+`run/head` as its HTCondor `LOCAL_DIR`. The pool directory stays on ARC
+when the head session is replaced. The published install supplies the
+Python package, scripts, and HTCondor binaries.
 
-## Images and flavours
+## Images and resource sizes
 
-- **Flavour** `c<cores>-m<ramGB>` from `RequestCpus` / `RequestMemory`, or
-  `flex` when `RequestMemory` is missing or below 1 GB. Flexible launches
-  omit Skaha `cores` and `ram` (server flexible policy); the worker
-  advertises 1 CPU and `flex_ram_gb` of MEMORY.
-- **Image** from job attribute `CanfarImage`, or the pool `default_image`
-  via a schedd job transform when the attribute is missing.
-- The scheduler keys demand by `(owner, image, flavour)`. Per-user caps
-  live in `var/user-caps/<user>.json`; unknown images are auto-enabled at
-  `default_max_workers`.
-- Session names: `cfs-<owner>-<slug>-cN-mM-<stamp>-<n>` or `…-flex-…`
-  (≤ 49 characters).
+The scheduler groups idle vanilla jobs by owner, image, and resource
+size. It reads `CanfarImage` from the job ad. If the operator set
+`default_image`, a schedd transform fills it in for vanilla jobs that
+omit it.
 
-## Scheduler loop
+A fixed-size worker uses a label such as `c1-m3`. It comes from the
+requested CPU count and the memory request rounded up to a whole GB.
+When the memory request is below 1024 MB or missing, the scheduler asks
+Skaha for a flexible allocation by omitting CPU and RAM from the request.
+The flexible worker advertises one CPU and `flex_ram_gb` of memory to
+Condor. The worker name encodes the owner prefix, image identifier,
+resource size, batch, and replica number so the scheduler can recognize
+the session on later polls.
 
-Each poll (default 30 s):
+## What the scheduler does each pass
 
-1. Reload `etc/pool.json` if its mtime changed.
-2. Mint Condor IDTOKENS for registrations that have a certificate only.
-3. Query idle vanilla jobs and startd slots (`CanfarPool == "shared"`).
-4. List Skaha headless sessions for each owner and reconcile starting,
-   available, running, and retiring workers. A failed listing retains the
-   last known inventory for that owner and pauses their new launches.
-5. Allocate free places to idle demand beyond available or starting workers.
-   Per-user image caps apply throughout. Set `max_pool_workers` to the
-   shared session budget for cross-user capacity handoffs.
-6. When `soft_drain` is enabled, request retirement for workers above an
-   image cap. When the shared budget is full, request retirement only if
-   eligible demand needs capacity. HTCondor EffectivePriority and the
-   number of workers already allocated to each owner guide the handoff.
-   A surplus idle worker is preferred to a busy worker.
-7. Hold idle jobs when the owner's registered certificate is missing or
-   expired (`hold_on_expired_token`).
+1. Reload pool settings if the file changed and mint tokens for users
+   whose registrations need one.
+2. Query the schedd for idle vanilla jobs and read the shared worker ads
+   from the collector. List headless sessions from Skaha per owner. If a
+   listing fails, keep the last known inventory for that owner and pause
+   their new launches until a listing succeeds.
+3. Reconcile worker ads and session IDs or names. A session that Skaha
+   reports as running without a matching Condor ad counts as
+   `unregistered`. This still counts against the user's worker cap.
+4. Launch sessions for unmet demand within each user's image cap and any
+   pool-wide limit. The first time an owner requests an image, the
+   scheduler adds it with `default_max_workers` as that user's cap.
+5. If peaceful retirement is enabled, ask eligible workers to exit when
+   needed to enforce an image cap or free a place for another owner at the
+   shared limit. HTCondor's EffectivePriority and current worker counts
+   guide those handoffs. The scheduler prefers an available worker when
+   choosing a session to retire.
+6. Write a snapshot to `scheduler_status.json` for `canfar-pool status`.
+   The scheduler may also hold an owner's idle jobs if the registered
+   CADC proxy is missing or expired.
 
-Retirement requests live in the operator-owned `var/worker-retirements`
-directory and survive a scheduler restart. Each capable worker checks for
-its own Skaha session ID every 15 seconds and issues a local
-`condor_off -peaceful -master`. The startd stops taking jobs, the current job
-finishes, and then the foreground worker exits. The session occupies
-capacity until it disappears from Skaha. Its eventual place is accounted
-for before requesting more retirements.
+Retirement requests are files under `var/worker-retirements`. A capable
+worker checks for its own session ID every 15 seconds and uses
+`condor_off -peaceful -master` against its local master. This lets its job
+finish before the session exits. The scheduler keeps counting the session
+until it disappears from Skaha, and accounts for its future departure
+when planning further retirements. It only requests retirement for
+registered workers that advertise support.
 
-New requests target registered workers that advertise retirement support.
-Workers must start with the updated bootstrap and generated Condor config
-to advertise support.
-Worker slots remain dedicated to the same owner, image, and compatible
-flavour throughout their lifetime.
+## Spooled submissions
 
-## Registry discovery
+There are two transfers to consider.
 
-Skaha is found through the IVOA registry, not a hard-coded URL:
+1. **Submitter to head.** With `condor_submit -spool`, the client stages the
+   job on the head. HTCondor rewrites the job's `Iwd` to its directory in
+   the spool and records the original directory as `SUBMIT_Iwd`. The
+   head's `condor_shadow` can open its working directory even when the
+   submit directory is private.
+2. **Head to worker.** `should_transfer_files` controls whether HTCondor
+   sends files to the execute sandbox. The shared-ARC example sets it to
+   `NO`, uses `remote_initialdir = $$([SUBMIT_Iwd])`, and runs an
+   executable already on ARC. Jobs that set `YES` can use staged inputs
+   in their execute sandbox.
 
-1. GET `registry_url` (default `https://www.canfar.net/reg/resource-caps`).
-2. Take the capabilities URL for `skaha_uri` (default
-   `ivo://cadc.nrc.ca/skaha`).
-3. Prefer capability `http://www.opencadc.org/std/platform#session-1` with
-   security method `ivo://ivoa.net/sso#tls-with-certificate`.
-4. Strip trailing `/session` → base URL for the `canfar` client.
+When `require_spool` is enabled, the generated head configuration checks
+new vanilla job ads for HTCondor's spooling-input hold (status 5, hold
+code 16). This check rejects a vanilla submission that does not use
+spooling. Workflow clients can use the equivalent HTCondor API
+operation. The generated job transform copies the original `Iwd` to
+`RemoteIwd` if the job leaves it unset. The schedd applies the transform
+before it rewrites `Iwd` to the spool.
 
-The result is cached in `etc/skaha_endpoint.json`.
+In the [Kickstart example](../kickstart.md#submit-a-test-job), `log` is the
+Condor event log and the relative `output` and `error` paths receive stdout
+and stderr through the shadow while the job runs. All three files can be
+retrieved with `condor_transfer_data` once the job is completed. This
+works with file transfer set to `NO` because the two streams are enabled
+explicitly. Files the program writes directly to ARC stay where the
+program writes them. HTCondor records `StageOutFinish` when the download
+completes.
 
-## Authentication
+## Registry and credentials
 
-Submitters copy `~/.ssl/cadcproxy.pem` into
-`var/registrations/$USER/cadcproxy.pem` via `canfar-pool register`. The
-scheduler mints `$USER@canfar-shared` Condor IDTOKENS with the POOL signing
-key. Skaha creates use the registered PEM (never a shared home PEM for
-another user). See [identity.md](identity.md).
+The scheduler discovers Skaha through the IVOA registry. It resolves
+`skaha_uri` in the resource-caps registry, uses the platform session
+capability with certificate authentication, and strips the trailing
+`/session` to get the client base URL. The resolved endpoint is stored in
+`etc/skaha_endpoint.json`.
+
+The scheduler uses each owner's registered CADC proxy for Skaha calls.
+Condor IDTOKENs are minted with the head's POOL signing key and distributed
+to submitters and workers as described in the
+[operator credentials guide](../operator/identity.md).
