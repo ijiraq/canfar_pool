@@ -183,7 +183,10 @@ def _submitter_hints(
     if idle == 0:
         hints.append("no idle jobs waiting; running work uses the slots above")
         return hints
-    if starting or in_flight:
+    awaiting_condor = sum(int(r.get("unregistered") or 0) for *_, r in rows)
+    if awaiting_condor:
+        hints.append(f"{awaiting_condor} running Skaha worker(s) await Condor registration")
+    elif starting or in_flight:
         hints.append("Skaha workers are starting; jobs should match once slots appear")
     if unclaimed > 0 and idle > 0:
         hints.append(
@@ -280,6 +283,7 @@ def _print_submitter_scheduler_status(
             print(
                 f"            {flavour:<8} {short}: idle={row.get('idle')} "
                 f"slots={row.get('slots')} starting={row.get('starting')} "
+                f"unregistered={row.get('unregistered', 0)} "
                 f"unclaimed={row.get('unclaimed')} in_flight={row.get('in_flight')}"
             )
 
@@ -375,7 +379,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
             for key, row in sorted(status.get("demands", {}).items()):
                 print(
                     f"            {key}: idle={row.get('idle')} unclaimed={row.get('unclaimed')} "
-                    f"slots={row.get('slots')} starting={row.get('starting')} retiring={row.get('retiring', 0)}"
+                    f"slots={row.get('slots')} starting={row.get('starting')} "
+                    f"unregistered={row.get('unregistered', 0)} retiring={row.get('retiring', 0)}"
                 )
     elif pid is not None:
         try:

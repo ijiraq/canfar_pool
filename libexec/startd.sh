@@ -16,6 +16,7 @@
 #   CANFAR_POOL_FLAVOUR        cN-mM or flex (optional; derived from cores/ram)
 #   CANFAR_POOL_MEMORY_MARGIN  fraction of the memory the guard keeps free
 #   CANFAR_POOL_RELEASE        pinned release directory (optional)
+#   CANFAR_POOL_TOKEN_FILE     shared path to the owner's submitter IDTOKEN
 
 set -u
 
@@ -69,7 +70,10 @@ cores=${CANFAR_POOL_CORES:?CANFAR_POOL_CORES is not set}
 ram_gb=${CANFAR_POOL_RAM_GB:?CANFAR_POOL_RAM_GB is not set}
 worker="${CANFAR_POOL_BASE:-cfp-manual}-${REPLICA_ID:-1}"
 
-export USER=${USER:-$(id -un)}
+if [ -z "${USER:-}" ]; then
+    USER=$(id -un) || exit 2
+fi
+export USER
 export HOME=${HOME:-/arc/home/$USER}
 
 export CANFAR_POOL_WORKER=$worker
@@ -84,7 +88,13 @@ scratch=/scratch
 [ -w "$scratch" ] || scratch=${TMPDIR:-/tmp}
 export CANFAR_POOL_LOCAL="$scratch/canfar-pool/$worker"
 
-mkdir -p "$CANFAR_POOL_LOG" "$CANFAR_POOL_LOCAL"/{execute,lock,run,spool} || exit 2
+mkdir -p "$CANFAR_POOL_LOCAL"/{execute,lock,run,spool} || exit 2
+install -d -m 700 "$CANFAR_POOL_LOCAL"/{tokens.d,passwords.d} || exit 2
+if ! mkdir -p "$CANFAR_POOL_LOG" || [ ! -w "$CANFAR_POOL_LOG" ]; then
+    echo "canfar-pool startd: shared worker log is unavailable; using local logs" >&2
+    export CANFAR_POOL_LOG="$CANFAR_POOL_LOCAL/log"
+    mkdir -p "$CANFAR_POOL_LOG" || exit 2
+fi
 log="$CANFAR_POOL_LOG/bootstrap.log"
 say() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*" | tee -a "$log"; }
 
@@ -94,6 +104,26 @@ if ! read -r head_addr < "$POOL_DIR/head.addr"; then
 fi
 export CANFAR_POOL_HEAD=${head_addr%%:*}
 
+token_source=${CANFAR_POOL_TOKEN_FILE:-}
+token_name=${token_source##*/}
+if [ -n "$token_name" ]; then
+    # Legacy pools may only have the token installed from canfar-pool env.
+    if [ ! -r "$token_source" ] || [ ! -s "$token_source" ]; then
+        token_source="$HOME/.condor/tokens.d/$token_name"
+    fi
+fi
+if [ -z "$token_name" ] || [ ! -f "$token_source" ] || [ ! -r "$token_source" ] || [ ! -s "$token_source" ]; then
+    say "no readable Condor IDTOKEN for $USER; run canfar-pool register and eval its env"
+    exit 3
+fi
+# HTCondor expects the daemon to own its local token file and rejects group
+# or other access. The shared token is owned by the head and delivered by ACL.
+if ! install -m 600 -- "$token_source" "$CANFAR_POOL_LOCAL/tokens.d/worker.token"; then
+    say "could not stage the Condor IDTOKEN for $USER"
+    exit 3
+fi
+
+export CANFAR_POOL_CONDOR_ROOT="$RELEASE"
 export CONDOR_CONFIG="$POOL_DIR/etc/condor_config.worker"
 export PATH="$RELEASE/bin:$RELEASE/sbin:$PATH"
 # The image's own libraries must not shadow the ones the release ships.
@@ -140,4 +170,9 @@ rc=$?
 kill "$guard_pid" 2>/dev/null
 [ -z "$retirement_pid" ] || kill "$retirement_pid" 2>/dev/null
 say "condor_master exited with $rc"
-exit $rc
+if [ "$rc" -ne 0 ]; then
+    for daemon_log in "$CANFAR_POOL_LOG/MasterLog" "$CANFAR_POOL_LOG/StartLog"; do
+        [ ! -f "$daemon_log" ] || tail -n 20 "$daemon_log" >&2
+    done
+fi
+exit "$rc"

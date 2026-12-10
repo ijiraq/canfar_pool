@@ -23,9 +23,9 @@ def _validate_directory(path: Path) -> None:
 
 def load_requests(directory: Path) -> dict[str, str]:
     """Return outstanding requests keyed by session ID, with the owner as the value."""
+    _validate_directory(directory.parent)
     if not directory.exists() and not directory.is_symlink():
         return {}
-    _validate_directory(directory.parent)
     _validate_directory(directory)
     return {
         path.name: path.read_text().strip()

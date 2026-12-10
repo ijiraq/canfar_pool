@@ -9,7 +9,7 @@ Every submitter and daemon authenticates in the Condor trust domain
 | --- | --- | --- |
 | Head daemons | `$service_user@domain` | Minted at `init` into `secrets/tokens.d/service.token` |
 | Submitter | `$USER@domain` | Scheduler mints after `register`; client copies into `~/.condor/tokens.d` via `env` |
-| Worker startd | same as job Owner | Per-session token / FS on the worker |
+| Worker startd | same as job Owner | The owner’s IDTOKEN copied into private worker scratch at startup |
 
 `canfar-pool register` always uses the login name. There is no flag that
 chooses a different Condor identity.
@@ -44,6 +44,12 @@ eval "$(canfar-pool env --pool-dir $CANFAR_POOL_DIR)"
 If `env` warns that there is no Condor IDTOKEN yet, the registration PEM
 is present but the scheduler has not written `var/idtokens/$USER@$domain`.
 That mint is ops-side only (needs the POOL signing key under `secrets/`).
+
+A worker reads only its owner’s IDTOKEN from `var/idtokens`, with a fallback
+to that owner's token installed by `canfar-pool env`. It stores a private
+copy in its scratch directory for authentication to the head. Condor’s
+match password authenticates the connection between the execute and submit
+daemons. The head’s POOL signing key stays on the head.
 
 ### Collector authentication and file modes
 

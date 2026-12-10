@@ -272,6 +272,7 @@ class Scheduler:
         by_image: Counter[tuple[str, str]] = Counter()
         by_owner: Counter[str] = Counter()
         starting: Counter[OwnedDemand] = Counter()
+        unregistered: Counter[OwnedDemand] = Counter()
         slots: Counter[OwnedDemand] = Counter()
         available: Counter[OwnedDemand] = Counter()
         unclaimed: Counter[OwnedDemand] = Counter()
@@ -294,6 +295,8 @@ class Scheduler:
                 retiring[demand] += 1
             elif session.id not in slot_ids and session.name not in slot_names:
                 starting[demand] += 1
+                if session.status == "Running":
+                    unregistered[demand] += 1
         for sid, entry in accepted.items():
             count_worker(entry.demand)
             if sid not in slot_ids:
@@ -384,6 +387,7 @@ class Scheduler:
                 "slots": slots[demand],
                 "unclaimed": unclaimed[demand],
                 "starting": starting[demand],
+                "unregistered": unregistered[demand],
                 "in_flight": in_flight[demand],
                 "retiring": retiring[demand],
                 "launched": launches[demand],

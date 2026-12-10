@@ -108,6 +108,9 @@ canfar-pool stop          # operators; queued jobs stay in spool
 
 Submitters see their own idle jobs, workers, caps, and hints (cached
 scheduler snapshot — no Skaha poll). Operators see pool-wide demand.
+`unregistered` counts Skaha sessions that report Running while their slots
+are still missing from Condor. If that count persists, check the affected
+worker's `StartLog` or the output of `canfar logs <session-id>`.
 
 ## Share worker capacity across users
 

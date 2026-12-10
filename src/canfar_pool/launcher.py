@@ -76,6 +76,7 @@ class Launcher:
             "CANFAR_POOL_FLAVOUR": flavour.name,
             "CANFAR_POOL_MEMORY_MARGIN": str(self.settings.memory_margin),
             "CANFAR_POOL_RELEASE": release_dir,
+            "CANFAR_POOL_TOKEN_FILE": str(self.layout.token_store(self.settings).condor_token_path(self.owner)),
             # Workers need the shared worker config + head address.
             "CANFAR_POOL_DIR": str(self.layout.root),
         }

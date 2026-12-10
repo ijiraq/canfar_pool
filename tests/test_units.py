@@ -108,6 +108,7 @@ def test_launcher_names_and_command(tmp_path: Path):
     assert first["args"] == f"{layout.startd_script(settings)} {tmp_path}"
     assert first["env"]["CANFAR_POOL_BASE"] == base
     assert first["env"]["CANFAR_POOL_IMAGE"] == "img:1"
+    assert first["env"]["CANFAR_POOL_TOKEN_FILE"] == str(layout.client_tokens / "alice@canfar-shared")
     assert first["cores"] == 2 and first["ram"] == 8
     assert all(c.isalnum() or c == "-" for c in first["name"])
 

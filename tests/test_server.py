@@ -376,7 +376,8 @@ def test_scheduler_auto_enables_and_launches(tmp_path: Path):
     assert all(p == store.certificate_path("alice") for p in seen_certs)
 
 
-def test_scheduler_lists_pending_sessions_without_flavour_error(tmp_path: Path):
+@pytest.mark.parametrize("session_status", ["Pending", "Running"])
+def test_scheduler_counts_sessions_without_registered_slots(tmp_path: Path, session_status):
     """Regression: _list_sessions must import Flavour (NameError broke scale-up)."""
     from canfar_pool.image import slug
 
@@ -396,7 +397,7 @@ def test_scheduler_lists_pending_sessions_without_flavour_error(tmp_path: Path):
 
     class ListingClient(_FakeClient):
         def list_headless(self):
-            return [{"id": "sid-pending", "name": name, "status": "Pending"}]
+            return [{"id": "sid-pending", "name": name, "status": session_status}]
 
     client = ListingClient()
 
@@ -419,6 +420,7 @@ def test_scheduler_lists_pending_sessions_without_flavour_error(tmp_path: Path):
     assert not any("Flavour" in p for p in problems)
     row = status["demands"][demand.key]
     assert row["starting"] == 1
+    assert row["unregistered"] == int(session_status == "Running")
     # 3 idle - 1 starting => launch 2 (under cap and max_new_per_cycle).
     assert row["launched"] == 2
     assert status["sessions"] >= 1

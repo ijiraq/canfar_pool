@@ -23,14 +23,13 @@ def _condor_path(layout: PoolLayout, settings: Settings) -> str:
         return str(layout.release_dir(settings) / "condor" / "current")
 
 
-def _common(layout: PoolLayout, settings: Settings, release: str) -> str:
+def _common(layout: PoolLayout, settings: Settings) -> str:
     domain = settings.domain
     service = settings.identity
     # Submitters authenticate as <user>@domain; daemons as service@domain.
     allow_users = f"*@{domain}"
     return f"""\
 POOL_DIR = {layout.root}
-RELEASE_DIR = {release}
 REQUIRE_LOCAL_CONFIG_FILE = False
 LOCAL_CONFIG_FILE =
 LOCAL_CONFIG_DIR =
@@ -52,12 +51,6 @@ SEC_CLIENT_AUTHENTICATION_METHODS = FS, IDTOKENS
 SEC_READ_AUTHENTICATION = REQUIRED
 SEC_DEFAULT_ENCRYPTION = REQUIRED
 SEC_DEFAULT_INTEGRITY = REQUIRED
-SEC_PASSWORD_DIRECTORY = {layout.passwords}
-SEC_PASSWORD_FILE = {layout.signing_key}
-SEC_TOKEN_POOL_SIGNING_KEY_FILE = {layout.signing_key}
-SEC_TOKEN_DIRECTORY = {layout.tokens}
-SEC_TOKEN_SYSTEM_DIRECTORY = {layout.tokens}
-
 ##  Service daemons plus every registered submitter in this trust domain.
 ALLOW_READ = {service}, {allow_users}
 ALLOW_WRITE = {service}, {allow_users}
@@ -124,7 +117,14 @@ JOB_TRANSFORM_CanfarDefaultImage @=end
     return f"""\
 ##  canfar-pool; edit etc/pool.json and restart.
 CONDOR_HOST = {head_ip}
-{_common(layout, settings, release)}
+RELEASE_DIR = {release}
+{_common(layout, settings)}
+SEC_PASSWORD_DIRECTORY = {layout.passwords}
+SEC_PASSWORD_FILE = {layout.signing_key}
+SEC_TOKEN_POOL_SIGNING_KEY_FILE = {layout.signing_key}
+SEC_TOKEN_DIRECTORY = {layout.tokens}
+SEC_TOKEN_SYSTEM_DIRECTORY = {layout.tokens}
+SEC_ENABLE_MATCH_PASSWORD_AUTHENTICATION = True
 LOCAL_DIR = {local}
 LOG = {layout.head_log}
 SPOOL = {layout.spool}
@@ -167,13 +167,21 @@ SYSTEM_PERIODIC_HOLD_SUBCODE = 1
 
 
 def render_worker(layout: PoolLayout, settings: Settings) -> str:
-    release = _condor_path(layout, settings)
     ccb = "CCB_ADDRESS = $(COLLECTOR_HOST)\n" if settings.use_ccb else ""
     return f"""\
 ##  Shared-server worker; per-session values from startd.sh env.
 CONDOR_HOST = $ENV(CANFAR_POOL_HEAD)
-{_common(layout, settings, release)}
+RELEASE_DIR = $ENV(CANFAR_POOL_CONDOR_ROOT)
+{_common(layout, settings)}
 LOCAL_DIR = $ENV(CANFAR_POOL_LOCAL)
+# The worker authenticates to the head with the owner's token. Condor's
+# match password authenticates traffic between execute and submit daemons.
+SEC_TOKEN_DIRECTORY = $(LOCAL_DIR)/tokens.d
+SEC_TOKEN_SYSTEM_DIRECTORY = $(LOCAL_DIR)/tokens.d
+SEC_PASSWORD_DIRECTORY = $(LOCAL_DIR)/passwords.d
+SEC_PASSWORD_FILE = $(SEC_PASSWORD_DIRECTORY)/POOL
+SEC_TOKEN_POOL_SIGNING_KEY_FILE = $(SEC_PASSWORD_FILE)
+SEC_ENABLE_MATCH_PASSWORD_AUTHENTICATION = True
 LOG = $ENV(CANFAR_POOL_LOG)
 SPOOL = $(LOCAL_DIR)/spool
 EXECUTE = $(LOCAL_DIR)/execute
