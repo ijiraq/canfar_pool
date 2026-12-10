@@ -58,7 +58,7 @@ Save this submit description as `job.sub`.
 MY.CanfarImage = "images.canfar.net/skaha/astroml:latest"
 request_cpus = 1
 request_memory = 1024
-executable = /arc/home/aakash05/script.sh
+executable = script.sh
 arguments = hello from $(Cluster).$(Process)
 log    = hello.$(Cluster).$(Process)
 output = hello.$(Cluster).$(Process).out
