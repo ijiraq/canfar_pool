@@ -278,6 +278,19 @@ def test_head_sets_default_canfar_image_transform(tmp_path: Path):
     assert "JOB_TRANSFORM_CanfarLostWorker" in head
 
 
+def test_head_spooling_policy_is_opt_in(tmp_path: Path):
+    layout = PoolLayout(tmp_path)
+    regular = render_head(layout, Settings(), "127.0.0.1")
+    strict = render_head(layout, Settings(require_spool=True, default_image="test/image:v1"), "127.0.0.1")
+
+    assert "SUBMIT_REQUIREMENT_CanfarRequireSpool" not in regular
+    assert "CanfarSpooledWorkdir" not in regular
+    assert "TARGET.JobUniverse =!= 5 || (TARGET.JobStatus =?= 5 && TARGET.HoldReasonCode =?= 16)" in strict
+    assert "condor_submit -spool job.sub" in strict
+    assert "CanfarDefaultImage, CanfarLostWorker, CanfarSpooledWorkdir" in strict
+    assert "RemoteIwd is undefined\n   COPY Iwd RemoteIwd" in strict
+
+
 def test_scheduler_env_includes_htcondor_pythonpath(tmp_path: Path):
     layout = PoolLayout(tmp_path / "server")
     settings = Settings(release_dir=str(tmp_path / "release"))

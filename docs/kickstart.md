@@ -74,6 +74,29 @@ MY.CanfarImage = "images.canfar.net/skaha/astroml:latest"
 If omitted, the schedd JOB_TRANSFORM sets `CanfarImage` from
 `default_image` in `etc/pool.json`.
 
+### Job submission from private ARC directories
+
+With `"require_spool": true` in the pool's `etc/pool.json`, the head
+requires submit-side spooling for new vanilla jobs. The setting takes
+effect when the head starts with a regenerated configuration. Submit from
+the desired ARC directory using:
+
+```bash
+condor_submit -spool job.sub
+# After the job completes:
+condor_transfer_data <job-id>
+```
+
+The submit client stages the job sandbox. The head preserves the original
+submit directory as the worker's working directory unless the submit file
+sets `remote_initialdir`. With `should_transfer_files = YES`, the worker
+can find staged files in `_CONDOR_SCRATCH_DIR`. Files the job writes directly
+to ARC are already there.
+
+Check that workflow tools stage their vanilla jobs before enabling this
+requirement. The ordinary `condor_submit` command needs the `-spool` flag,
+and API-based submitters need to use the equivalent spooling operation.
+
 ### BPS (LSST)
 
 Fixed size (default BPS `requestMemory` is 2048 MB → `c1-m2`):

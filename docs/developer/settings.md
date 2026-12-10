@@ -12,6 +12,7 @@ writes `etc/pool.json`.
 | --- | --- | --- |
 | `domain` | `canfar-shared` | Condor TRUST/UID/FILESYSTEM domain |
 | `service_user` | login name | Account that runs `condor_master` |
+| `require_spool` | `false` | Require submit-side spooling for new vanilla jobs and use their original submit directory on the worker. Takes effect on head restart. |
 | `default_image` | `""` | Job transform fills `CanfarImage` when missing |
 | `default_max_workers` | `20` | Cap when auto-enabling a new image for a user |
 | `port` | `9618` | Shared port on the head |

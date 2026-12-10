@@ -61,6 +61,9 @@ class Settings:
     default_image: str = ""
     """Applied by schedd JOB_TRANSFORM when a vanilla job omits ``CanfarImage``."""
 
+    require_spool: bool = False
+    """Require submit-side spooling for new vanilla jobs."""
+
     default_max_workers: int = 20
     """Cap applied when auto-enabling a new CanfarImage for a user."""
 

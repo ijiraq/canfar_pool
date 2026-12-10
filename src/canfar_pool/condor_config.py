@@ -111,9 +111,25 @@ JOB_TRANSFORM_CanfarDefaultImage @=end
    SET CanfarImage = "{default_image}"
 @end
 """
-    transform_names = "CanfarLostWorker"
+    transform_names = ["CanfarLostWorker"]
     if settings.default_image:
-        transform_names = "CanfarDefaultImage, CanfarLostWorker"
+        transform_names.insert(0, "CanfarDefaultImage")
+
+    spool_policy = ""
+    if settings.require_spool:
+        transform_names.append("CanfarSpooledWorkdir")
+        # HTCondor marks a remote-spooled submission with the SpoolingInput
+        # hold (16). The transforms run before it rewrites Iwd to the spool.
+        spool_policy = """
+SUBMIT_REQUIREMENT_NAMES = CanfarRequireSpool
+SUBMIT_REQUIREMENT_CanfarRequireSpool = TARGET.JobUniverse =!= 5 || (TARGET.JobStatus =?= 5 && TARGET.HoldReasonCode =?= 16)
+SUBMIT_REQUIREMENT_CanfarRequireSpool_REASON = "This CANFAR pool requires spooling for vanilla jobs. Submit with condor_submit -spool job.sub."
+
+JOB_TRANSFORM_CanfarSpooledWorkdir @=end
+   REQUIREMENTS JobUniverse =?= 5 && JobStatus =?= 5 && HoldReasonCode =?= 16 && RemoteIwd is undefined
+   COPY Iwd RemoteIwd
+@end
+"""
     return f"""\
 ##  canfar-pool; edit etc/pool.json and restart.
 CONDOR_HOST = {head_ip}
@@ -152,14 +168,14 @@ DAGMAN_MANAGER_JOB_APPEND_GETENV = True
 
 JOB_DEFAULT_LEASE_DURATION = {settings.job_lease}
 PERIODIC_EXPR_INTERVAL = 20
-JOB_TRANSFORM_NAMES = {transform_names}
+JOB_TRANSFORM_NAMES = {", ".join(transform_names)}
 {image_transform}JOB_TRANSFORM_CanfarLostWorker @=end
    REQUIREMENTS {scales_memory}
    SET PeriodicHold = {lost_worker}
    SET PeriodicHoldReason = "{lost_worker_reason}"
    SET PeriodicHoldSubCode = 34
 @end
-
+{spool_policy}
 SYSTEM_PERIODIC_HOLD = {too_many_starts}
 SYSTEM_PERIODIC_HOLD_REASON = "Job was started too often; its workers were probably lost."
 SYSTEM_PERIODIC_HOLD_SUBCODE = 1
