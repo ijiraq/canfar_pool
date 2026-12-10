@@ -51,26 +51,33 @@ Each poll (default 30 s):
 1. Reload `etc/pool.json` if its mtime changed.
 2. Mint Condor IDTOKENS for registrations that have a certificate only.
 3. Query idle vanilla jobs and startd slots (`CanfarPool == "shared"`).
-4. List Skaha headless sessions per owner prefix.
-5. Soft drain (when `soft_drain` is true), cloudscheduler-style — never
-   destroy a slot with Condor `Activity == Busy`:
-   - Cap overshoot: if `(owner, image)` occupancy exceeds that user's
-     image cap, destroy soft sessions (Pending first, then Unclaimed,
-     then Claimed/Idle) until under cap or `max_drain_per_cycle`.
-   - Priority reclaim: if a better Condor EffectivePriority owner has
-     Running shortfall (`idle_jobs - useful_slots`; Pending does not
-     count as useful), soft-drain worse-priority owners' surplus the
-     same way, throttled by the remaining drain budget.
-6. Launch enough sessions to cover idle work beyond unclaimed slots,
-   starting sessions, and in-flight creates, capped by the user's image
-   cap and `max_new_per_cycle`.
-7. Hold idle jobs when that owner's registered certificate is missing or
+4. List Skaha headless sessions for each owner and reconcile starting,
+   available, running, and retiring workers. A failed listing retains the
+   last known inventory for that owner and pauses their new launches.
+5. Allocate free places to idle demand beyond available or starting workers.
+   Per-user image caps apply throughout. Set `max_pool_workers` to the
+   shared session budget for cross-user capacity handoffs.
+6. When `soft_drain` is enabled, request retirement for workers above an
+   image cap. When the shared budget is full, request retirement only if
+   eligible demand needs capacity. HTCondor EffectivePriority and the
+   number of workers already allocated to each owner guide the handoff.
+   A surplus idle worker is preferred to a busy worker.
+7. Hold idle jobs when the owner's registered certificate is missing or
    expired (`hold_on_expired_token`).
-8. Delete Running sessions that never show a slot within `register_timeout`.
 
-Workers with no claim also exit after `noclaim_shutdown`. Soft drain is
-the explicit cross-user scale-down; owner-private `START` still prevents
-Condor from matching one user's jobs onto another's slots.
+Retirement requests live in the operator-owned `var/worker-retirements`
+directory and survive a scheduler restart. Each capable worker checks for
+its own Skaha session ID every 15 seconds and issues a local
+`condor_off -peaceful -master`. The startd stops taking jobs, the current job
+finishes, and then the foreground worker exits. The session occupies
+capacity until it disappears from Skaha. Its eventual place is accounted
+for before requesting more retirements.
+
+New requests target registered workers that advertise retirement support.
+Workers must start with the updated bootstrap and generated Condor config
+to advertise support.
+Worker slots remain dedicated to the same owner, image, and compatible
+flavour throughout their lifetime.
 
 ## Registry discovery
 

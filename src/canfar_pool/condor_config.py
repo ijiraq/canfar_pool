@@ -181,6 +181,11 @@ LOCK = $(LOCAL_DIR)/lock
 RUN = $(LOCAL_DIR)/run
 
 DAEMON_LIST = MASTER, SHARED_PORT, STARTD
+MASTER_ADDRESS_FILE = $(RUN)/master.address
+# The submitter owns this execute session. Its watcher uses local FS auth
+# to shut down this master peacefully when the service requests retirement.
+MASTER.ALLOW_ADMINISTRATOR = {settings.identity}, $ENV(USER)@{settings.domain}
+MASTER.SEC_ADMINISTRATOR_AUTHENTICATION_METHODS = FS
 {ccb}
 NUM_CPUS = $ENV(CANFAR_POOL_CORES)
 MEMORY = $ENV(CANFAR_POOL_RAM_MB)
@@ -195,7 +200,8 @@ CanfarFlavour = "$ENV(CANFAR_POOL_FLAVOUR)"
 CanfarWorker = "$ENV(CANFAR_POOL_WORKER)"
 CanfarSessionId = "$ENV(CANFAR_POOL_SESSION_ID)"
 CanfarOwner = "$ENV(USER)"
-STARTD_ATTRS = $(STARTD_ATTRS) CanfarPool CanfarImage CanfarFlavour CanfarWorker CanfarSessionId CanfarOwner
+CanfarRetirement = "$ENV(CANFAR_POOL_RETIREMENT)"
+STARTD_ATTRS = $(STARTD_ATTRS) CanfarRetirement CanfarPool CanfarImage CanfarFlavour CanfarWorker CanfarSessionId CanfarOwner
 
 CANFAR_FLEXIBLE = (MY.CanfarFlavour =?= "flex")
 CANFAR_SAME_FLAVOUR = (quantize(TARGET.RequestMemory, 1024) == MY.Memory)

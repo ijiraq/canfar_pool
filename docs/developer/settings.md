@@ -19,9 +19,10 @@ writes `etc/pool.json`.
 | `poll_interval` | `30` | Seconds between scheduler polls |
 | `max_new_per_cycle` | `20` | Max new sessions per (owner, image, flavour) per poll |
 | `create_concurrency` | `4` | Parallel Skaha create requests |
-| `soft_drain` | `true` | Soft-destroy Pending / non-Busy workers for cap overshoot and priority reclaim |
-| `max_drain_per_cycle` | `20` | Max soft-drain destroys per poll (all owners) |
-| `register_timeout` | `600` | Delete Running sessions with no slot |
+| `max_pool_workers` | `0` | Shared worker-session budget. Zero leaves cross-user capacity uncapped. |
+| `soft_drain` | `true` | Request peaceful retirement for image-cap overshoot and cross-user handoffs at the shared budget |
+| `max_drain_per_cycle` | `20` | Retirement requests per poll across all owners |
+| `register_timeout` | `600` | Reserved for unregistered-worker cleanup |
 | `noclaim_shutdown` | `600` | Unclaimed worker exit timeout |
 | `max_cores` / `max_ram_gb` | `32` / `192` | Largest fixed flavour the scheduler will request |
 | `flex_ram_gb` | `32` | Condor MEMORY ceiling for flexible (`flex`) workers |

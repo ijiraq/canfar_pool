@@ -15,10 +15,11 @@ import signal
 import sys
 import threading
 import time
-from collections import Counter
+from collections import Counter, defaultdict, deque
 from collections.abc import Callable
 from concurrent.futures import Executor, ThreadPoolExecutor
 from dataclasses import dataclass
+from heapq import heappop, heappush
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,7 @@ from .launcher import Launcher
 from .layout import PoolLayout, Settings, pool_dir_from_env
 from .poller import OwnedDemand, CondorPoller, PoolState, Slot, hold_owner_idle_jobs
 from .priorities import effective_priorities, priority_of
+from .retirement import load_requests, request_retirement
 from .skaha import SessionClient, SkahaClient
 from .token_store import RegisteredCredential, TokenStore
 
@@ -37,10 +39,6 @@ _LOG = logging.getLogger(__name__)
 _ALIVE = ("Pending", "Running")
 _LISTING_GRACE = 120.0
 _CERT_WARN = 24 * 3600.0
-# Soft-drain sort: Pending first, then Unclaimed, then other non-Busy.
-_RANK_PENDING = 0
-_RANK_UNCLAIMED = 1
-_RANK_IDLE = 2
 
 
 @dataclass(frozen=True)
@@ -58,14 +56,49 @@ class _Accepted:
     at: float
 
 
-@dataclass(frozen=True, order=True)
-class _SoftTarget:
-    """One Skaha session safe to destroy (no Busy job)."""
+def _assign_workers(
+    needs: Counter[OwnedDemand],
+    image_room: Counter[tuple[str, str]],
+    owner_load: Counter[str],
+    priorities: dict[str, float],
+    room: int | None,
+) -> Counter[OwnedDemand]:
+    """Assign open capacity, accounting for each owner's share after each assignment."""
+    if room == 0:
+        return Counter()
+    by_owner = defaultdict(deque)
+    for demand in sorted(needs):
+        if needs[demand] > 0:
+            by_owner[demand.owner].append(demand)
+    queue: list[tuple[float, int, str]] = []
 
-    rank: int
-    owner: str
-    image: str
-    session_id: str
+    def enqueue(owner: str) -> None:
+        count = owner_load[owner]
+        heappush(queue, (priority_of(owner, priorities) * (count + 1), count, owner))
+
+    for owner in by_owner:
+        enqueue(owner)
+    assigned: Counter[OwnedDemand] = Counter()
+    while queue and (room is None or room > 0):
+        _, _, owner = heappop(queue)
+        waiting = by_owner[owner]
+        while waiting:
+            demand = waiting[0]
+            pair = (owner, demand.image)
+            count = min(needs[demand], image_room[pair])
+            if count <= 0:
+                waiting.popleft()
+                continue
+            if room is not None:
+                count = 1
+                room -= count
+            assigned[demand] += count
+            needs[demand] -= count
+            image_room[pair] -= count
+            owner_load[owner] += count
+            enqueue(owner)
+            break
+    return assigned
 
 
 class Scheduler:
@@ -104,6 +137,7 @@ class Scheduler:
         self._cooldown: dict[OwnedDemand, float] = {}
         self._create_errors: dict[OwnedDemand, str] = {}
         self._held_owners: set[str] = set()
+        self._session_inventory: dict[str, dict[str, _Session]] = {}
         self._stop = threading.Event()
         self._settings_mtime = layout.settings_mtime()
         self.launched_total = 0
@@ -187,7 +221,7 @@ class Scheduler:
 
         # Collect owners that need work.
         owners = {d.owner for d in state.idle}
-        sessions_by_owner: dict[str, dict[str, _Session]] = {}
+        fresh_owners: set[str] = set()
         for owner in owners | set(self.token_store.list_users()):
             cred = self._credential_for(owner)
             if cred is None or cred.expired:
@@ -212,14 +246,15 @@ class Scheduler:
                 problems.append(f"{owner}: CADC certificate expires in {left / 3600:.1f} h")
             try:
                 client = self.client_factory(cred.certificate, owner)
-                sessions_by_owner[owner] = self._list_sessions(client, owner)
+                self._session_inventory[owner] = self._list_sessions(client, owner)
+                fresh_owners.add(owner)
             except Exception as exc:  # noqa: BLE001
                 _LOG.error("cannot list sessions for %s: %s", owner, exc)
                 problems.append(f"{owner}: cannot list Skaha sessions: {exc}")
         with self._lock:
             for sid in list(self._accepted):
                 owner = self._accepted[sid].demand.owner
-                bag = sessions_by_owner.get(owner, {})
+                bag = self._session_inventory.get(owner, {})
                 if sid in bag or now - self._accepted[sid].at > _LISTING_GRACE:
                     del self._accepted[sid]
             accepted = dict(self._accepted)
@@ -230,143 +265,141 @@ class Scheduler:
             cooling = dict(self._cooldown)
             problems += [f"{d.key}: {msg}" for d, msg in sorted(self._create_errors.items())]
 
-        rows: dict[str, dict[str, int]] = {}
-        all_sessions = {sid: s for bag in sessions_by_owner.values() for sid, s in bag.items()}
-
-        # Occupancy by (owner, image).
-        by_owner_image: Counter[tuple[str, str]] = Counter()
-        for session in all_sessions.values():
-            if session.demand is not None:
-                by_owner_image[session.owner, session.demand.image] += 1
-        for entry in accepted.values():
-            by_owner_image[entry.demand.owner, entry.demand.image] += 1
-        for demand, count in in_flight.items():
-            by_owner_image[demand.owner, demand.image] += count
-
-        registered_ids = {slot.session_id for slot in state.slots if slot.session_id}
-        registered_names = {slot.worker for slot in state.slots if slot.worker}
-
+        all_sessions = {
+            sid: session for bag in self._session_inventory.values() for sid, session in bag.items()
+        }
+        requests, can_retire = self._retirement_requests(all_sessions, state, fresh_owners, problems)
+        by_image: Counter[tuple[str, str]] = Counter()
+        by_owner: Counter[str] = Counter()
         starting: Counter[OwnedDemand] = Counter()
-        for session in all_sessions.values():
-            if session.demand is None:
-                continue
-            if session.id not in registered_ids and session.name not in registered_names:
-                starting[session.demand] += 1
-        for entry in accepted.values():
-            starting[entry.demand] += 1
-
+        slots: Counter[OwnedDemand] = Counter()
+        available: Counter[OwnedDemand] = Counter()
         unclaimed: Counter[OwnedDemand] = Counter()
-        slots_c: Counter[OwnedDemand] = Counter()
-        useful: Counter[OwnedDemand] = Counter()
-        live_names = {s.name for s in all_sessions.values()}
+        retiring: Counter[OwnedDemand] = Counter()
+
+        def count_worker(demand: OwnedDemand) -> None:
+            by_image[demand.owner, demand.image] += 1
+            by_owner[demand.owner] += 1
+
+        slot_ids = {slot.session_id for slot in state.slots if slot.session_id}
+        slot_names = {slot.worker for slot in state.slots if slot.worker}
+        listed_names = {session.name for session in all_sessions.values()}
+        for session in all_sessions.values():
+            demand = session.demand
+            if demand is None:
+                by_owner[session.owner] += 1
+                continue
+            count_worker(demand)
+            if session.id in requests:
+                retiring[demand] += 1
+            elif session.id not in slot_ids and session.name not in slot_names:
+                starting[demand] += 1
+        for sid, entry in accepted.items():
+            count_worker(entry.demand)
+            if sid not in slot_ids:
+                starting[entry.demand] += 1
+        for demand, count in in_flight.items():
+            by_image[demand.owner, demand.image] += count
+            by_owner[demand.owner] += count
+
+        candidates: list[tuple[Slot, OwnedDemand]] = []
         for slot in state.slots:
             owner = state.slot_owners.get(slot.name, "")
-            if not owner or slot.demand is None:
+            if not owner or slot.demand is None or slot.session_id in requests:
                 continue
-            owned = OwnedDemand(owner, slot.demand.image, slot.demand.flavour)
-            if slot.session_id not in all_sessions and slot.worker not in live_names:
-                # Still count slots that belong to owners we could not list.
-                pass
-            slots_c[owned] += 1
-            useful[owned] += 1
+            demand = OwnedDemand(owner, slot.demand.image, slot.demand.flavour)
+            slots[demand] += 1
+            if slot.available:
+                available[demand] += 1
             if slot.unclaimed:
-                unclaimed[owned] += 1
+                unclaimed[demand] += 1
+            if (
+                slot.session_id not in all_sessions
+                and slot.session_id not in accepted
+                and slot.worker not in listed_names
+            ):
+                count_worker(demand)
+            session = all_sessions.get(slot.session_id)
+            if (
+                can_retire
+                and slot.retirement_supported
+                and session is not None
+                and session.status == "Running"
+                and session.owner == owner
+                and session.name == slot.worker
+                and session.demand == demand
+                and owner in fresh_owners
+            ):
+                candidates.append((slot, demand))
 
-        drained = 0
-        drain_reasons: list[str] = []
-        drained_ids: set[str] = set()
-        if self.settings.soft_drain:
-            budget = max(0, int(self.settings.max_drain_per_cycle))
-            n, reasons, ids = self._soft_drain_cap_overshoot(
-                all_sessions, state, by_owner_image, budget
-            )
-            drained += n
-            drain_reasons.extend(reasons)
-            drained_ids.update(ids)
-            budget -= n
-            if budget > 0:
-                n, reasons, ids = self._soft_drain_priority(
-                    all_sessions, state, state.idle, useful, budget
+        total = sum(by_owner.values())
+        pool_limit = max(0, self.settings.max_pool_workers)
+        open_slots = max(0, pool_limit - total) if pool_limit else None
+        caps: dict[tuple[str, str], int] = {}
+        needs: Counter[OwnedDemand] = Counter()
+        image_room: Counter[tuple[str, str]] = Counter()
+        for demand, idle in state.idle.items():
+            need = idle - available[demand] - starting[demand] - in_flight[demand]
+            if need <= 0 or demand in cooling or demand.owner not in fresh_owners:
+                continue
+            if not demand.flavour.flexible and (
+                demand.flavour.cores > self.settings.max_cores
+                or demand.flavour.ram_gb > self.settings.max_ram_gb
+            ):
+                problems.append(
+                    f"{demand.key}: {idle} idle job(s) exceed the configured maximum worker flavour"
                 )
-                drained += n
-                drain_reasons.extend(reasons)
-                drained_ids.update(ids)
+                continue
+            pair = (demand.owner, demand.image)
+            if pair not in caps:
+                caps[pair] = self._ensure_image(*pair)
+            image_room[pair] = max(0, caps[pair] - by_image[pair])
+            if image_room[pair] > 0:
+                needs[demand] = min(need, self.settings.max_new_per_cycle)
 
-            if drained:
-                # Rebuild occupancy / starting after destroys for launch math.
-                by_owner_image = Counter()
-                for session in all_sessions.values():
-                    if session.demand is not None:
-                        by_owner_image[session.owner, session.demand.image] += 1
-                for entry in accepted.values():
-                    by_owner_image[entry.demand.owner, entry.demand.image] += 1
-                for demand, count in in_flight.items():
-                    by_owner_image[demand.owner, demand.image] += count
-                registered_ids = {slot.session_id for slot in state.slots if slot.session_id}
-                registered_names = {slot.worker for slot in state.slots if slot.worker}
-                starting = Counter()
-                for session in all_sessions.values():
-                    if session.demand is None:
-                        continue
-                    if session.id not in registered_ids and session.name not in registered_names:
-                        starting[session.demand] += 1
-                for entry in accepted.values():
-                    starting[entry.demand] += 1
-                slots_c = Counter()
-                unclaimed = Counter()
-                for slot in state.slots:
-                    if slot.session_id in drained_ids:
-                        continue
-                    owner = state.slot_owners.get(slot.name, "")
-                    if not owner or slot.demand is None:
-                        continue
-                    owned = OwnedDemand(owner, slot.demand.image, slot.demand.flavour)
-                    slots_c[owned] += 1
-                    if slot.unclaimed:
-                        unclaimed[owned] += 1
+        priorities = self.priorities_fn() if pool_limit and needs else {}
+        owner_load = by_owner.copy()
+        active_requests = {sid for sid in requests if sid in all_sessions}
+        for sid in active_requests:
+            owner_load[all_sessions[sid].owner] -= 1
+        launches = _assign_workers(needs, image_room, owner_load, priorities, open_slots)
+        launch_count = sum(launches.values())
 
-        demands = set(state.idle) | set(starting) | set(slots_c) | set(in_flight)
-        for demand in sorted(demands):
-            idle = state.idle[demand]
-            need = idle - unclaimed[demand] - starting[demand] - in_flight[demand]
-            launch = 0
-            cred = self._credential_for(demand.owner)
-            if need > 0 and cred is not None and not cred.expired:
-                if not demand.flavour.flexible and (
-                    demand.flavour.cores > self.settings.max_cores
-                    or demand.flavour.ram_gb > self.settings.max_ram_gb
-                ):
-                    problems.append(
-                        f"{idle} idle job(s) for {demand.owner} ask for {demand.flavour.name}, "
-                        f"larger than c{self.settings.max_cores}-m{self.settings.max_ram_gb}"
-                    )
-                elif demand not in cooling:
-                    cap = self._ensure_image(demand.owner, demand.image)
-                    room = cap - by_owner_image[demand.owner, demand.image]
-                    launch = max(0, min(need, room, self.settings.max_new_per_cycle))
-            if launch:
-                by_owner_image[demand.owner, demand.image] += launch
-                self._launch(demand, launch)
-            rows[demand.key] = {
-                "idle": idle,
-                "slots": slots_c[demand],
+        new_requests: dict[str, str] = {}
+        if candidates and self.settings.soft_drain:
+            new_requests = self._retire_workers(
+                candidates, state, needs, image_room, owner_load, priorities, caps, by_image,
+                total + launch_count - len(active_requests), pool_limit, retiring, problems,
+            )
+            for slot, demand in candidates:
+                if slot.session_id in new_requests:
+                    slots[demand] -= 1
+                    unclaimed[demand] -= int(slot.unclaimed)
+
+        for demand, count in launches.items():
+            self._launch(demand, count)
+        rows = {
+            demand.key: {
+                "idle": state.idle[demand],
+                "slots": slots[demand],
                 "unclaimed": unclaimed[demand],
                 "starting": starting[demand],
                 "in_flight": in_flight[demand],
-                "launched": launch,
+                "retiring": retiring[demand],
+                "launched": launches[demand],
             }
-
-        total = len(all_sessions) + len(accepted) + sum(in_flight.values())
+            for demand in set(state.idle) | set(starting) | set(slots) | set(in_flight) | set(retiring)
+        }
         return self._write_status(
             now,
             rows,
-            total,
+            total + launch_count,
             problems,
             state,
             minted=minted,
             pending_mint=pending_mint,
-            drained=drained,
-            drain_reasons=drain_reasons,
+            drained=len(new_requests),
+            drain_reasons=list(new_requests.values()),
         )
 
     def _list_sessions(self, client: SessionClient, owner: str) -> dict[str, _Session]:
@@ -386,197 +419,115 @@ class Scheduler:
             out[sid] = _Session(sid, name, status, owner, demand)
         return out
 
-    def _busy_session_ids(self, state: PoolState) -> set[str]:
-        return {slot.session_id for slot in state.slots if slot.session_id and slot.busy}
-
-    def _slot_by_session(self, state: PoolState) -> dict[str, Slot]:
-        out: dict[str, Slot] = {}
-        for slot in state.slots:
-            if slot.session_id and slot.session_id not in out:
-                out[slot.session_id] = slot
-        return out
-
-    def _soft_targets(
+    def _retirement_requests(
         self,
-        all_sessions: dict[str, _Session],
+        sessions: dict[str, _Session],
         state: PoolState,
-        *,
-        owner: str | None = None,
-        image: str | None = None,
-    ) -> list[_SoftTarget]:
-        """Sessions safe to destroy, Pending before Unclaimed before Claimed/Idle."""
-        busy = self._busy_session_ids(state)
-        by_slot = self._slot_by_session(state)
-        targets: list[_SoftTarget] = []
-        for session in all_sessions.values():
-            if owner is not None and session.owner != owner:
-                continue
-            img = session.demand.image if session.demand else ""
-            if image is not None and img != image:
-                continue
-            if not img:
-                continue
-            if session.id in busy:
-                continue
-            slot = by_slot.get(session.id)
-            if session.status == "Pending" or slot is None:
-                rank = _RANK_PENDING
-            elif slot.unclaimed:
-                rank = _RANK_UNCLAIMED
-            elif slot.soft:
-                rank = _RANK_IDLE
-            else:
-                continue
-            targets.append(_SoftTarget(rank, session.owner, img, session.id))
-        return sorted(targets)
-
-    def _destroy_soft(
-        self,
-        all_sessions: dict[str, _Session],
-        targets: list[_SoftTarget],
-        reason: str,
-        budget: int,
-    ) -> tuple[int, list[str], set[str]]:
-        """Destroy up to ``budget`` soft targets; mutate ``all_sessions``."""
-        if budget <= 0 or not targets:
-            return 0, [], set()
-        by_owner: dict[str, list[str]] = {}
-        chosen: list[_SoftTarget] = []
-        for target in targets:
-            if len(chosen) >= budget:
-                break
-            if target.session_id not in all_sessions:
-                continue
-            chosen.append(target)
-            by_owner.setdefault(target.owner, []).append(target.session_id)
-        destroyed_ids: set[str] = set()
-        reasons: list[str] = []
-        for owner, ids in by_owner.items():
-            cred = self._credential_for(owner)
-            if cred is None or cred.expired:
-                _LOG.warning("soft drain skip %s: no usable certificate", owner)
-                continue
-            try:
-                client = self.client_factory(cred.certificate, owner)
-                client.destroy(ids)
-            except Exception as exc:  # noqa: BLE001
-                _LOG.error("soft drain destroy failed for %s: %s", owner, exc)
-                continue
-            for sid in ids:
-                all_sessions.pop(sid, None)
-                destroyed_ids.add(sid)
-                reasons.append(f"{reason} {owner} {sid}")
-            self.drained_total += len(ids)
-            _LOG.info("soft drain %s: destroyed %d session(s) for %s", reason, len(ids), owner)
-        return len(destroyed_ids), reasons, destroyed_ids
-
-    def _soft_drain_cap_overshoot(
-        self,
-        all_sessions: dict[str, _Session],
-        state: PoolState,
-        by_owner_image: Counter[tuple[str, str]],
-        budget: int,
-    ) -> tuple[int, list[str], set[str]]:
-        """Destroy soft sessions until each (owner, image) occupancy <= cap."""
-        if budget <= 0:
-            return 0, [], set()
-        pairs = sorted({(s.owner, s.demand.image) for s in all_sessions.values() if s.demand})
-        total = 0
-        reasons: list[str] = []
-        ids: set[str] = set()
-        for owner, image in pairs:
-            if budget <= 0:
-                break
-            cap = self._ensure_image(owner, image)
-            over = by_owner_image[owner, image] - cap
-            if over <= 0:
-                continue
-            targets = self._soft_targets(all_sessions, state, owner=owner, image=image)
-            n, r, destroyed = self._destroy_soft(
-                all_sessions, targets, "cap", min(budget, over)
-            )
-            by_owner_image[owner, image] -= n
-            total += n
-            reasons.extend(r)
-            ids.update(destroyed)
-            budget -= n
-        return total, reasons, ids
-
-    def _soft_drain_priority(
-        self,
-        all_sessions: dict[str, _Session],
-        state: PoolState,
-        idle: Counter[OwnedDemand],
-        useful: Counter[OwnedDemand],
-        budget: int,
-    ) -> tuple[int, list[str], set[str]]:
-        """Drain soft sessions from worse-priority owners while better ones have shortfall."""
-        if budget <= 0:
-            return 0, [], set()
+        fresh_owners: set[str],
+        problems: list[str],
+    ) -> tuple[dict[str, str], bool]:
         try:
-            priorities = self.priorities_fn()
-        except Exception as exc:  # noqa: BLE001
-            _LOG.warning("priority soft drain skipped: %s", exc)
-            return 0, [], set()
+            directory = self.layout.retirement_dir
+            requests = load_requests(directory)
+            slot_ids = {slot.session_id for slot in state.slots}
+            for sid, owner in list(requests.items()):
+                if owner in fresh_owners and sid not in sessions and sid not in slot_ids:
+                    (directory / sid).unlink(missing_ok=True)
+                    del requests[sid]
+            return requests, True
+        except OSError as exc:
+            problems.append(f"cannot read worker retirement requests: {exc}")
+            return {}, False
 
-        shortfall_by_owner: Counter[str] = Counter()
-        for demand, count in idle.items():
-            shortfall_by_owner[demand.owner] += max(0, count - useful[demand])
-        helpers = {o for o, s in shortfall_by_owner.items() if s > 0}
-        if not helpers:
-            return 0, [], set()
+    def _retire_workers(
+        self,
+        candidates: list[tuple[Slot, OwnedDemand]],
+        state: PoolState,
+        needs: Counter[OwnedDemand],
+        image_room: Counter[tuple[str, str]],
+        owner_load: Counter[str],
+        priorities: dict[str, float],
+        caps: dict[tuple[str, str], int],
+        by_image: Counter[tuple[str, str]],
+        future_occupancy: int,
+        pool_limit: int,
+        retiring: Counter[OwnedDemand],
+        problems: list[str],
+    ) -> dict[str, str]:
+        """Request retirement, keeping the capacity occupied until Skaha confirms exit."""
+        budget = max(0, self.settings.max_drain_per_cycle)
+        reasons: dict[str, str] = {}
+        requested: set[str] = set()
+        excess = by_image.copy()
+        for demand, count in retiring.items():
+            excess[demand.owner, demand.image] -= count
 
-        best_helper_prio = min(priority_of(o, priorities) for o in helpers)
-        soft_owners = {s.owner for s in all_sessions.values()}
-        victims = sorted(
-            (
-                o
-                for o in soft_owners
-                if priority_of(o, priorities) > best_helper_prio
-                and any(
-                    t.owner == o
-                    for t in self._soft_targets(all_sessions, state, owner=o)
-                )
-            ),
-            key=lambda o: (-priority_of(o, priorities), o),
+        def retire(slot: Slot, demand: OwnedDemand, reason: str) -> bool:
+            sid = slot.session_id
+            requested.add(sid)
+            try:
+                request_retirement(self.layout.retirement_dir, sid, demand.owner)
+            except (OSError, ValueError) as exc:
+                problems.append(f"{demand.owner}: cannot request retirement of {slot.worker}: {exc}")
+                return False
+            retiring[demand] += 1
+            owner_load[demand.owner] -= 1
+            reasons[sid] = f"{reason} {demand.owner} {sid}"
+            self.drained_total += 1
+            _LOG.info("requested peaceful retirement for %s (%s)", slot.worker, reason)
+            return True
+
+        candidates.sort(key=lambda target: (not target[0].available, target[0].session_id))
+        for slot, demand in candidates:
+            if len(requested) >= budget:
+                return reasons
+            pair = (demand.owner, demand.image)
+            if pair not in caps:
+                caps[pair] = self._ensure_image(*pair)
+            if excess[pair] > caps[pair] and retire(slot, demand, "cap"):
+                excess[pair] -= 1
+                future_occupancy -= 1
+        if not pool_limit:
+            return reasons
+
+        # Existing retirements can satisfy waiting demand. Reserve those places
+        # in the same order used when actual capacity becomes free.
+        reserved = _assign_workers(
+            needs, image_room, owner_load, priorities, max(0, pool_limit - future_occupancy)
         )
-        total = 0
-        reasons: list[str] = []
-        ids: set[str] = set()
-        remaining_shortfall = sum(shortfall_by_owner[o] for o in helpers)
-        for owner in victims:
-            if budget <= 0 or remaining_shortfall <= 0:
+        future_occupancy += sum(reserved.values())
+        while len(requested) < budget:
+            waiting = [d for d, count in needs.items() if count > 0 and image_room[d.owner, d.image] > 0]
+            if not waiting:
                 break
-            # Only drain while this victim is worse than some helper that still needs room.
-            helpers_beating = [
-                h
-                for h in helpers
-                if shortfall_by_owner[h] > 0
-                and priority_of(h, priorities) < priority_of(owner, priorities)
-            ]
-            if not helpers_beating:
-                continue
-            want = min(
-                budget,
-                remaining_shortfall,
-                sum(shortfall_by_owner[h] for h in helpers_beating),
+            recipient = min(
+                waiting,
+                key=lambda d: (priority_of(d.owner, priorities) * (owner_load[d.owner] + 1), owner_load[d.owner], d),
             )
-            targets = self._soft_targets(all_sessions, state, owner=owner)
-            n, r, destroyed = self._destroy_soft(all_sessions, targets, "priority", want)
-            total += n
-            reasons.extend(r)
-            ids.update(destroyed)
-            budget -= n
-            remaining_shortfall -= n
-            # Reduce helper shortfalls (accounting only; next poll recomputes).
-            left = n
-            for h in sorted(helpers_beating, key=lambda x: priority_of(x, priorities)):
-                if left <= 0:
-                    break
-                take = min(left, shortfall_by_owner[h])
-                shortfall_by_owner[h] -= take
-                left -= take
-        return total, reasons, ids
+            score = priority_of(recipient.owner, priorities) * (owner_load[recipient.owner] + 1)
+            victims = []
+            for slot, demand in candidates:
+                if demand.owner == recipient.owner or slot.session_id in requested:
+                    continue
+                surplus = state.idle[demand] == 0
+                victim_score = priority_of(demand.owner, priorities) * owner_load[demand.owner]
+                if surplus or victim_score > score:
+                    victims.append((slot, demand, surplus, victim_score))
+            if not victims:
+                needs[recipient] = 0
+                continue
+            victim, demand, _, _ = min(
+                victims, key=lambda v: (not v[0].available, not v[2], -v[3], v[0].session_id)
+            )
+            if not retire(victim, demand, "priority"):
+                continue
+            future_occupancy -= 1
+            if future_occupancy < pool_limit:
+                needs[recipient] -= 1
+                image_room[recipient.owner, recipient.image] -= 1
+                owner_load[recipient.owner] += 1
+                future_occupancy += 1
+        return reasons
 
     def _image_from_name(self, owner: str, name: str) -> str | None:
         prefix = self.layout.session_prefix(owner)
@@ -641,6 +592,7 @@ class Scheduler:
             "mode": "shared",
             "time": now,
             "sessions": sessions,
+            "pool_limit": self.settings.max_pool_workers,
             "running_jobs": state.running if state else 0,
             "demands": rows,
             "problems": problems,

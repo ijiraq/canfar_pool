@@ -109,10 +109,26 @@ canfar-pool stop          # operators; queued jobs stay in spool
 Submitters see their own idle jobs, workers, caps, and hints (cached
 scheduler snapshot — no Skaha poll). Operators see pool-wide demand.
 
-When a user lowers an image cap in `var/user-caps/`, or a better Condor
-EffectivePriority user is waiting with idle jobs, the scheduler soft-drains
-Pending and non-Busy workers (never Busy) so Skaha capacity frees for the
-waiting work. See [developer/architecture.md](developer/architecture.md).
+## Share worker capacity across users
+
+Set `max_pool_workers` in the pool's `etc/pool.json` to the number of
+worker sessions you want the pool to share. A value of `0` leaves the
+shared budget uncapped. Each owner's image caps still apply.
+
+When the shared budget is full and a waiting owner needs room, the
+scheduler uses Condor EffectivePriority and current worker allocation
+to choose which workers should retire. A retiring worker finishes its
+current job before exiting. Watch the pool limit, retirement requests,
+and each demand's `retiring` count with `canfar-pool status`.
+
+On upgrade, check that the pool's pinned `release_dir` is the new
+release at the next planned head restart. Workers launched with the new
+bootstrap and worker config advertise retirement support. Existing
+workers can run out naturally. Keep `var` and `var/worker-retirements`
+service-owned and writable only by the service account.
+
+Setting `soft_drain` to `false` stops new retirement requests.
+Requests already published are picked up by their workers.
 
 ## Ops check: Condor IDTOKEN mint stuck
 

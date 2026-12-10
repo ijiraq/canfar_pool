@@ -99,6 +99,29 @@ export PATH="$RELEASE/bin:$RELEASE/sbin:$PATH"
 # The image's own libraries must not shadow the ones the release ships.
 unset LD_LIBRARY_PATH PYTHONPATH PYTHONHOME
 
+# Watch only this session's request. Resolve the master from its local
+# address file so a worker never sends the command to the pool head.
+export CANFAR_POOL_RETIREMENT=false
+retirement_pid=
+condor_off="$RELEASE/sbin/condor_off"
+[ -x "$condor_off" ] || condor_off="$RELEASE/bin/condor_off"
+if [ -x "$condor_off" ] && [[ "$CANFAR_POOL_SESSION_ID" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+    export CANFAR_POOL_RETIREMENT=true
+    request="$POOL_DIR/var/worker-retirements/$CANFAR_POOL_SESSION_ID"
+    (
+        while sleep 15; do
+            if [ -f "$request" ] && read -r owner < "$request" && [ "$owner" = "$USER" ] &&
+                read -r master_addr < "$CANFAR_POOL_LOCAL/run/master.address"; then
+                if "$condor_off" -peaceful -master -addr "$master_addr"; then
+                    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) peaceful retirement requested for $CANFAR_POOL_SESSION_ID"
+                    exit 0
+                fi
+            fi
+        done
+    ) >> "$log" 2>&1 &
+    retirement_pid=$!
+fi
+
 say "worker $worker image $CANFAR_POOL_IMAGE flavour $CANFAR_POOL_FLAVOUR" \
     "session ${CANFAR_POOL_SESSION_ID:-unknown} host $(hostname) head $head_addr"
 
@@ -115,5 +138,6 @@ guard_pid=$!
 "$RELEASE/sbin/condor_master" -f
 rc=$?
 kill "$guard_pid" 2>/dev/null
+[ -z "$retirement_pid" ] || kill "$retirement_pid" 2>/dev/null
 say "condor_master exited with $rc"
 exit $rc
