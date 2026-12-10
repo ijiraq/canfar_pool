@@ -34,20 +34,15 @@ class Slot:
     worker: str
     state: str
     activity: str = ""
+    retirement_supported: bool = False
 
     @property
     def unclaimed(self) -> bool:
         return self.state == "Unclaimed"
 
     @property
-    def busy(self) -> bool:
-        """True when a job is executing on this slot."""
-        return self.activity == "Busy"
-
-    @property
-    def soft(self) -> bool:
-        """True when destroying this slot would not kill a running job."""
-        return not self.busy
+    def available(self) -> bool:
+        return self.unclaimed or (self.state == "Claimed" and self.activity == "Idle")
 
     @property
     def demand(self) -> Demand | None:
@@ -141,6 +136,7 @@ class CondorPoller:
                 "Name",
                 "State",
                 "Activity",
+                "CanfarRetirement",
                 "CanfarFlavour",
                 "CanfarImage",
                 "CanfarSessionId",
@@ -160,6 +156,7 @@ class CondorPoller:
                     worker=str(ad.get("CanfarWorker", "")),
                     state=str(ad.get("State", "")),
                     activity=str(ad.get("Activity", "")),
+                    retirement_supported=ad.get("CanfarRetirement") == "true",
                 )
             )
         return state

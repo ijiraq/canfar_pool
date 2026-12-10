@@ -61,6 +61,9 @@ class Settings:
     default_image: str = ""
     """Applied by schedd JOB_TRANSFORM when a vanilla job omits ``CanfarImage``."""
 
+    require_spool: bool = False
+    """Require submit-side spooling for new vanilla jobs."""
+
     default_max_workers: int = 20
     """Cap applied when auto-enabling a new CanfarImage for a user."""
 
@@ -71,11 +74,14 @@ class Settings:
     max_new_per_cycle: int = 20
     create_concurrency: int = 4
     poll_interval: int = 30
+    max_pool_workers: int = 0
+    """Pool-wide session limit. Zero leaves admission uncapped across owners."""
+
     soft_drain: bool = True
-    """Destroy Pending / non-Busy workers for cap overshoot and priority reclaim."""
+    """Retire workers that exceed an image cap or are needed for a capacity handoff."""
 
     max_drain_per_cycle: int = 20
-    """Max soft-drain destroys per scheduler poll (all owners)."""
+    """Maximum retirement requests per scheduler poll across all owners."""
 
     noclaim_shutdown: int = 600
     register_timeout: int = 600
@@ -209,6 +215,10 @@ class PoolLayout:
     def registrations_dir(self) -> Path:
         """Sticky drop box: ``var/registrations/<user>/{cadcproxy.pem,condor.idtoken}``."""
         return self.root / "var" / "registrations"
+
+    @property
+    def retirement_dir(self) -> Path:
+        return self.root / "var" / "worker-retirements"
 
     @property
     def user_caps_dir(self) -> Path:

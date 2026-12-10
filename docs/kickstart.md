@@ -1,82 +1,135 @@
 # canfar-pool kickstart
 
-An HTCondor pool whose execute nodes are Skaha headless sessions.
+Use HTCondor to run jobs in CANFAR headless sessions. The pool launches a
+worker with the image and resources a job needs. The worker runs as the
+person who submitted the job.
 
-Privacy is the pool directory path (`$CANFAR_POOL_DIR`). Operators run the
-head; submitters register a certificate and submit jobs. Images are
-auto-enabled from job `CanfarImage` (or the pool `default_image`).
+If you run the pool, start with the [Operator guide](operator/README.md).
+If you have a pool to submit to, follow the steps below.
 
-## Prerequisites
+## Connect to the pool
 
-- A CANFAR / Skaha account and a live `~/.ssl/cadcproxy.pem`.
-- The published install on `PATH`.
-- For operators: a session (or host) that will run `condor_master`.
-
-## Operators: start the head
-
-```bash
-export PATH=/arc/share/jkavelaars/canfar-pool/bin:$PATH
-export CANFAR_POOL_DIR=/arc/share/jkavelaars/canfar-condor-server
-
-canfar-pool init
-canfar-pool start
-canfar-pool status
-```
-
-`init` creates the signing key, configs, and sticky registrations dir.
-`start` launches the schedd and the multi-owner scheduler. Use
-`canfar-pool restart` if the head session died but spool on `/arc` remains.
-
-## Submitters: register and submit
+You need a CANFAR account, a valid CADC proxy at `~/.ssl/cadcproxy.pem`, and
+the install and pool paths from your operator. The paths here are examples.
 
 ```bash
 export PATH=/arc/share/jkavelaars/canfar-pool/bin:$PATH
 export CANFAR_POOL_DIR=/arc/share/jkavelaars/canfar-condor-server
 
 canfar-pool register
-# wait up to one poll (~30s) for Condor IDTOKEN mint
-eval "$(canfar-pool env)"
 ```
 
-Any vanilla HTCondor job works:
+Register again when your proxy is renewed. The scheduler creates your Condor
+IDTOKEN on a poll after registration. Once the token is ready, set up each
+new submit shell and check that it can see the queue.
 
 ```bash
-cat > hello.sub <<'EOF'
-universe = vanilla
-executable = /bin/echo
-arguments = hello from $(Cluster).$(Process)
-output = hello.$(Cluster).$(Process).out
-error  = hello.$(Cluster).$(Process).err
-log    = hello.log
-request_cpus = 1
-request_memory = 1024
-queue 4
-EOF
-
-condor_submit hello.sub
+eval "$(canfar-pool env)"
 condor_q
 ```
 
-Session size is `c<cores>-m<ramGB>` after rounding memory up to whole GB
-(HTCondor `request_memory` is MB; Skaha ram is integer GB).
+If `env` says the IDTOKEN is missing, wait for another scheduler poll and
+run it again. If that persists, ask the operator to check
+[token creation](operator/identity.md#when-a-submitter-is-waiting-for-a-token).
 
-Omit `request_memory` (or set it below 1024 MB) to use Skaha **flexible**
-mode: the pool launches workers without `cores`/`ram`, so the container
-starts small and may burst up to `flex_ram_gb` (default 32 GB). Condor
-still advertises that ceiling so jobs match.
+## Submit a test job
 
-A different image for some jobs:
+Run `condor_submit -spool` from the ARC directory where you want the job to
+start. Spooling gives the scheduler and its `condor_shadow` process a working
+directory on the head that they can access. The worker can then use your
+original ARC directory under your own account. Without spooling, jobs from
+private directories can go on hold with `Cannot access initial working
+directory`. The head can require `-spool` for new vanilla jobs through the
+[`require_spool` setting](operator/settings.md).
 
-```text
+The example runs a script that already lives on ARC. Use your own path in
+`executable` and make sure the script is executable. For a quick test, the
+script can contain the following.
+
+```sh
+#!/bin/sh
+printf '%s\n' "$*"
+printf '%s\n' 'This line goes to stderr.' >&2
+```
+
+Save this submit description as `job.sub`.
+
+```condor
 MY.CanfarImage = "images.canfar.net/skaha/astroml:latest"
+request_cpus = 1
+request_memory = 1024
+executable = /arc/home/aakash05/script.sh
+arguments = hello from $(Cluster).$(Process)
+log    = hello.$(Cluster).$(Process)
+output = hello.$(Cluster).$(Process).out
+error  = hello.$(Cluster).$(Process).err
+universe = vanilla
+should_transfer_files = NO
+remote_initialdir = $$([SUBMIT_Iwd])
+transfer_executable = False
+stream_output = True
+stream_error = True
+queue 4
 ```
 
-If omitted, the schedd JOB_TRANSFORM sets `CanfarImage` from
-`default_image` in `etc/pool.json`.
+```bash
+condor_submit -spool job.sub
+```
 
-### BPS (LSST)
+Save the cluster ID printed by `condor_submit`. HTCondor applies the settings
+above `queue 4` to all four jobs.
 
-Fixed size (default BPS `requestMemory` is 2048 MB → `c1-m2`):
+- `remote_initialdir` uses the original submit directory on the worker. The
+  worker opens the ARC script and any other ARC inputs as your account.
+- `should_transfer_files = NO` and `transfer_executable = False` are for this
+  shared-filesystem example. With `should_transfer_files = YES`, you can
+  give HTCondor job inputs to copy to the execute sandbox.
+- `log` records Condor events such as when the job starts and exits.
+  `output` and `error` name the files for stdout and stderr. With streaming
+  enabled and these relative file names, the streams go to the head spool
+  while the job runs. Files the script writes directly to ARC are already
+  there.
+
+This job asks for one CPU and 1024 MB, which gives a `c1-m1` worker. The
+pool rounds fixed memory requests up to the next whole GB. A request below
+1024 MB, including HTCondor's default when you omit it, asks for a flexible
+worker with one advertised CPU. You can omit `MY.CanfarImage` if the operator
+has set a default image.
+
+## Retrieve the log, stdout, and stderr
+
+In the same submit environment, wait until the jobs show `C` (completed,
+or `JobStatus = 4`). Replace `12345` with your cluster ID.
+
+```bash
+cluster=12345
+condor_q "$cluster" -nobatch
+condor_transfer_data "$cluster"
+```
+
+Use a job ID such as `12345.0` to fetch just one job. With the relative file
+names above, the files return to the original submit directory. For job
+`12345.0`, look for `hello.12345.0` (Condor event log),
+`hello.12345.0.out` (stdout), and `hello.12345.0.err` (stderr).
+
+HTCondor's default for a spooled job is to keep the completed entry and
+files available for up to ten days. The entry can still show `C` after you
+fetch the files. While the job is in the queue, you can confirm that
+retrieval finished by checking for a `StageOutFinish` timestamp.
+
+```bash
+condor_q "$cluster" -af ClusterId ProcId JobStatus StageOutFinish
+```
+
+See [completed-job cleanup](operator/README.md#completed-jobs-and-spool-space)
+if you want completed entries to clear as soon as their files are retrieved.
+
+## Submit through LSST BPS
+
+Use a BPS submission path that supports spooling if your operator has
+enabled `require_spool`. Test one small workflow first. A typical fixed
+request of 2048 MB uses a `c1-m2` worker with one CPU. To choose an image,
+set `+CanfarImage` in the Condor profile.
 
 ```yaml
 site:
@@ -86,67 +139,6 @@ site:
         +CanfarImage: "images.canfar.net/skaha/astroml:latest"
 ```
 
-Flexible (override BPS default; `0` is falsy so HTCondor gets no
-`request_memory` line → flavour `flex`):
-
-```yaml
-requestMemory: 0
-# leave memoryMultiplier unset / empty
-site:
-  canfar:
-    profile:
-      condor:
-        +CanfarImage: "images.canfar.net/skaha/astroml:latest"
-```
-
-## Status and stop
-
-```bash
-canfar-pool status
-canfar-pool stop          # operators; queued jobs stay in spool
-```
-
-Submitters see their own idle jobs, workers, caps, and hints (cached
-scheduler snapshot — no Skaha poll). Operators see pool-wide demand.
-
-When a user lowers an image cap in `var/user-caps/`, or a better Condor
-EffectivePriority user is waiting with idle jobs, the scheduler soft-drains
-Pending and non-Busy workers (never Busy) so Skaha capacity frees for the
-waiting work. See [developer/architecture.md](developer/architecture.md).
-
-## Ops check: Condor IDTOKEN mint stuck
-
-`register` only copies the CADC proxy. The scheduler mints
-`$USER@$domain` into `var/idtokens/` on the next poll (~30s). If
-`canfar-pool env` still warns `no Condor IDTOKEN yet` after a minute:
-
-```bash
-# Who is waiting for a mint?
-python3 -c "import json; print(json.load(open('$CANFAR_POOL_DIR/scheduler_status.json')).get('pending_condor_mint'))"
-
-# Mint / registration errors (condor_master discards scheduler stderr)
-tail -50 "$CANFAR_POOL_DIR/log/head/CanfarPoolSchedulerLog"
-```
-
-`pending_condor_mint` non-empty, or a `cannot mint Condor IDTOKEN` line in
-`problems` / the log, means the scheduler could not write the token (POOL
-key, permissions on `var/idtokens`, or `condor_token_create`). Fix the
-cause; the next poll retries. After a successful mint the submitter must
-re-run `eval "$(canfar-pool env …)"`.
-
-Also confirm the file exists and is readable by that user:
-
-```bash
-ls -la "$CANFAR_POOL_DIR/var/idtokens/"
-ls -la "$CANFAR_POOL_DIR/var/registrations/"
-```
-
-Details: [developer/identity.md](developer/identity.md).
-
-## Environment
-
-| Variable | Meaning |
-| --- | --- |
-| `CANFAR_POOL_DIR` | Pool tree (default `~/canfar-condor-server`) |
-| `CANFAR_SHARED_POOL_DIR` | Deprecated alias for `CANFAR_POOL_DIR` |
-| `CANFAR_POOL_PREFIX` | Published install prefix (set by the release) |
+For the BPS plugin that omits `request_memory` when `requestMemory` is zero,
+set `requestMemory: 0` and leave `memoryMultiplier` unset to request flexible
+workers.

@@ -157,6 +157,7 @@ def _submitter_hints(
     rows: list[tuple[str, str, str, dict]],
     caps: dict[str, int],
     stale: bool,
+    pool_full: bool = False,
 ) -> list[str]:
     """Short diagnosis lines for 'why aren't my jobs running?'."""
     hints: list[str] = []
@@ -177,25 +178,28 @@ def _submitter_hints(
     starting = sum(int(r.get("starting") or 0) for *_, r in rows)
     unclaimed = sum(int(r.get("unclaimed") or 0) for *_, r in rows)
     in_flight = sum(int(r.get("in_flight") or 0) for *_, r in rows)
-    workers = slots + starting + in_flight
+    workers = slots + starting + in_flight + sum(int(r.get("retiring") or 0) for *_, r in rows)
 
     if idle == 0:
         hints.append("no idle jobs waiting; running work uses the slots above")
         return hints
-    if starting or in_flight:
+    awaiting_condor = sum(int(r.get("unregistered") or 0) for *_, r in rows)
+    if awaiting_condor:
+        hints.append(f"{awaiting_condor} running Skaha worker(s) await Condor registration")
+    elif starting or in_flight:
         hints.append("Skaha workers are starting; jobs should match once slots appear")
     if unclaimed > 0 and idle > 0:
         hints.append(
             f"{unclaimed} ready slot(s) unclaimed — flavour/image may not match idle jobs"
         )
-    if workers == 0 and not starting and not in_flight:
+    if workers == 0 and not pool_full:
         hints.append("no workers yet for your idle jobs; scheduler should launch next poll")
     # Cap pressure per image
     by_image: dict[str, int] = {}
     for _key, image, _flavour, row in rows:
         by_image[image] = by_image.get(image, 0) + int(row.get("slots") or 0) + int(
             row.get("starting") or 0
-        ) + int(row.get("in_flight") or 0)
+        ) + int(row.get("in_flight") or 0) + int(row.get("retiring") or 0)
     for image, used in by_image.items():
         cap = caps.get(image)
         if cap is not None and used >= cap and idle > 0:
@@ -230,11 +234,16 @@ def _print_submitter_scheduler_status(
     unclaimed = sum(int(r.get("unclaimed") or 0) for *_, r in rows)
     in_flight = sum(int(r.get("in_flight") or 0) for *_, r in rows)
 
+    retiring = sum(int(r.get("retiring") or 0) for *_, r in rows)
     print(f"jobs      {idle} idle in the pool for you")
     print(
         f"workers   {slots} matched slot(s), {starting} starting, "
-        f"{unclaimed} unclaimed, {in_flight} launch in-flight"
+        f"{unclaimed} unclaimed, {in_flight} launch in-flight, {retiring} retiring"
     )
+    pool_limit = status.get("pool_limit") or 0
+    pool_full = bool(pool_limit and (status.get("sessions") or 0) >= pool_limit)
+    if idle and pool_full:
+        print(f"capacity  pool limit of {pool_limit} workers reached")
 
     caps = layout.load_user_caps(login)
     if caps or rows:
@@ -243,7 +252,7 @@ def _print_submitter_scheduler_status(
         for _key, image, _flavour, row in rows:
             by_image[image] = by_image.get(image, 0) + int(row.get("slots") or 0) + int(
                 row.get("starting") or 0
-            ) + int(row.get("in_flight") or 0)
+            ) + int(row.get("in_flight") or 0) + int(row.get("retiring") or 0)
         images = sorted(set(by_image) | set(caps))
         if images:
             bits = []
@@ -274,11 +283,12 @@ def _print_submitter_scheduler_status(
             print(
                 f"            {flavour:<8} {short}: idle={row.get('idle')} "
                 f"slots={row.get('slots')} starting={row.get('starting')} "
+                f"unregistered={row.get('unregistered', 0)} "
                 f"unclaimed={row.get('unclaimed')} in_flight={row.get('in_flight')}"
             )
 
     for hint in _submitter_hints(
-        has_token=has_token, proxy_ok=proxy_ok, rows=rows, caps=caps, stale=stale
+        has_token=has_token, proxy_ok=proxy_ok, rows=rows, caps=caps, stale=stale, pool_full=pool_full
     ):
         print(f"hint      {hint}")
 
@@ -349,11 +359,13 @@ def _cmd_status(args: argparse.Namespace) -> int:
             status = json.loads(layout.status_file.read_text())
         except (OSError, json.JSONDecodeError):
             status = {}
-        print(f"sessions  {status.get('sessions', '-')} pool-wide")
+        occupied = status.get("sessions", "-")
+        pool_limit = status.get("pool_limit") or 0
+        print(f"sessions  {occupied}/{pool_limit} pool-wide" if pool_limit else f"sessions  {occupied} pool-wide")
         drained = int(status.get("drained") or 0)
         if drained:
             print(
-                f"drained   {drained} this poll"
+                f"retire    {drained} requested this poll"
                 f" (total {status.get('drained_total', '-')})"
             )
             for reason in (status.get("drain_reasons") or [])[:10]:
@@ -367,7 +379,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
             for key, row in sorted(status.get("demands", {}).items()):
                 print(
                     f"            {key}: idle={row.get('idle')} unclaimed={row.get('unclaimed')} "
-                    f"slots={row.get('slots')} starting={row.get('starting')}"
+                    f"slots={row.get('slots')} starting={row.get('starting')} "
+                    f"unregistered={row.get('unregistered', 0)} retiring={row.get('retiring', 0)}"
                 )
     elif pid is not None:
         try:
