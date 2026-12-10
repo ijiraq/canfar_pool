@@ -19,9 +19,12 @@ writes `etc/pool.json`.
 | `poll_interval` | `30` | Seconds between scheduler polls |
 | `max_new_per_cycle` | `20` | Max new sessions per (owner, image, flavour) per poll |
 | `create_concurrency` | `4` | Parallel Skaha create requests |
+| `soft_drain` | `true` | Soft-destroy Pending / non-Busy workers for cap overshoot and priority reclaim |
+| `max_drain_per_cycle` | `20` | Max soft-drain destroys per poll (all owners) |
 | `register_timeout` | `600` | Delete Running sessions with no slot |
 | `noclaim_shutdown` | `600` | Unclaimed worker exit timeout |
-| `max_cores` / `max_ram_gb` | `32` / `192` | Largest flavour the scheduler will request |
+| `max_cores` / `max_ram_gb` | `32` / `192` | Largest fixed flavour the scheduler will request |
+| `flex_ram_gb` | `32` | Condor MEMORY ceiling for flexible (`flex`) workers |
 | `memory_margin` | `0.05` | Fraction kept free by memguard |
 | `job_lease` | `300` | Seconds before a vanished worker's job is requeued |
 | `max_job_starts` | `10` | Hold jobs started more times than this |
@@ -31,7 +34,7 @@ writes `etc/pool.json`.
 | `skaha_uri` | `ivo://cadc.nrc.ca/skaha` | Registry URI of Skaha |
 | `token_ttl` | 7 days | Hint for Condor token lifetime |
 | `hold_on_expired_token` | `true` | Hold idle jobs when PEM missing/expired |
-| `ops_group` | `canfar-pool-ops` | Group for sticky registrations parent |
+| `ops_group` | `canfar-condor-ops` | Group for sticky registrations parent |
 | `submitters_group` | `skaha-users` | Group allowed to create registration dirs |
 | `release_dir` | set at first init | Pinned shared release path |
 

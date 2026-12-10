@@ -11,7 +11,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from .auth import DEFAULT_CERTIFICATE
+from .auth import default_certificate
 from .condor_config import write_configs
 from .head import PoolError, _head_answers, condor_env, ensure_condor, ensure_endpoint, run_tool
 from .layout import PoolLayout, Settings
@@ -72,6 +72,8 @@ def _make_dirs(layout: PoolLayout, settings: Settings) -> None:
 
 
 def _make_signing_key(layout: PoolLayout) -> None:
+    # secrets/ stays 0700 — signing key and daemon tokens are not for submitters.
+    # Client IDTOKENs live in var/idtokens/ (see TokenStore.ensure_token_dir).
     for directory in (layout.secrets, layout.passwords, layout.tokens):
         directory.mkdir(parents=True, exist_ok=True)
         directory.chmod(0o700)
@@ -91,6 +93,7 @@ def prepare(layout: PoolLayout, settings: Settings) -> Settings:
     layout.save_settings(settings)
     _make_dirs(layout, settings)
     _make_signing_key(layout)
+    layout.token_store(settings).ensure_token_dir()
     write_configs(layout, settings, local_ip(), scheduler=True)
     if not layout.service_token.exists():
         mint_user_condor_token(layout, settings, settings.service_user, dest=layout.service_token)
@@ -145,7 +148,7 @@ def register_user(
     Returns the stored ``cadcproxy.pem`` under ``var/registrations/<user>/``.
     """
     user = getpass.getuser()
-    source = Path(certificate).expanduser() if certificate else DEFAULT_CERTIFICATE
+    source = Path(certificate).expanduser() if certificate else default_certificate()
     store = layout.token_store(settings)
     try:
         record = store.put_certificate(user, source)

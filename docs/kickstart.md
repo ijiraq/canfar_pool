@@ -60,6 +60,11 @@ condor_q
 Session size is `c<cores>-m<ramGB>` after rounding memory up to whole GB
 (HTCondor `request_memory` is MB; Skaha ram is integer GB).
 
+Omit `request_memory` (or set it below 1024 MB) to use Skaha **flexible**
+mode: the pool launches workers without `cores`/`ram`, so the container
+starts small and may burst up to `flex_ram_gb` (default 32 GB). Condor
+still advertises that ceiling so jobs match.
+
 A different image for some jobs:
 
 ```text
@@ -71,7 +76,22 @@ If omitted, the schedd JOB_TRANSFORM sets `CanfarImage` from
 
 ### BPS (LSST)
 
+Fixed size (default BPS `requestMemory` is 2048 MB → `c1-m2`):
+
 ```yaml
+site:
+  canfar:
+    profile:
+      condor:
+        +CanfarImage: "images.canfar.net/skaha/astroml:latest"
+```
+
+Flexible (override BPS default; `0` is falsy so HTCondor gets no
+`request_memory` line → flavour `flex`):
+
+```yaml
+requestMemory: 0
+# leave memoryMultiplier unset / empty
 site:
   canfar:
     profile:
@@ -85,6 +105,43 @@ site:
 canfar-pool status
 canfar-pool stop          # operators; queued jobs stay in spool
 ```
+
+Submitters see their own idle jobs, workers, caps, and hints (cached
+scheduler snapshot — no Skaha poll). Operators see pool-wide demand.
+
+When a user lowers an image cap in `var/user-caps/`, or a better Condor
+EffectivePriority user is waiting with idle jobs, the scheduler soft-drains
+Pending and non-Busy workers (never Busy) so Skaha capacity frees for the
+waiting work. See [developer/architecture.md](developer/architecture.md).
+
+## Ops check: Condor IDTOKEN mint stuck
+
+`register` only copies the CADC proxy. The scheduler mints
+`$USER@$domain` into `var/idtokens/` on the next poll (~30s). If
+`canfar-pool env` still warns `no Condor IDTOKEN yet` after a minute:
+
+```bash
+# Who is waiting for a mint?
+python3 -c "import json; print(json.load(open('$CANFAR_POOL_DIR/scheduler_status.json')).get('pending_condor_mint'))"
+
+# Mint / registration errors (condor_master discards scheduler stderr)
+tail -50 "$CANFAR_POOL_DIR/log/head/CanfarPoolSchedulerLog"
+```
+
+`pending_condor_mint` non-empty, or a `cannot mint Condor IDTOKEN` line in
+`problems` / the log, means the scheduler could not write the token (POOL
+key, permissions on `var/idtokens`, or `condor_token_create`). Fix the
+cause; the next poll retries. After a successful mint the submitter must
+re-run `eval "$(canfar-pool env …)"`.
+
+Also confirm the file exists and is readable by that user:
+
+```bash
+ls -la "$CANFAR_POOL_DIR/var/idtokens/"
+ls -la "$CANFAR_POOL_DIR/var/registrations/"
+```
+
+Details: [developer/identity.md](developer/identity.md).
 
 ## Environment
 

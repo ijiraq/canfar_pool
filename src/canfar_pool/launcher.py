@@ -60,11 +60,20 @@ class Launcher:
             candidate = Path(release_dir).resolve().parent.parent
             if (candidate / "condor").is_dir():
                 prefix = candidate
+        # Flexible: omit cores+ram on Skaha create; Condor still needs
+        # NUM_CPUS / MEMORY ads — advertise 1 CPU and flex_ram_gb ceiling.
+        if flavour.flexible:
+            cores_ad, ram_ad = 1, self.settings.flex_ram_gb
+            cores_req, ram_req = None, None
+        else:
+            cores_ad, ram_ad = flavour.cores, flavour.ram_gb
+            cores_req, ram_req = flavour.cores, flavour.ram_gb
         env = {
             "CANFAR_POOL_BASE": base,
             "CANFAR_POOL_IMAGE": image,
-            "CANFAR_POOL_CORES": str(flavour.cores),
-            "CANFAR_POOL_RAM_GB": str(flavour.ram_gb),
+            "CANFAR_POOL_CORES": str(cores_ad),
+            "CANFAR_POOL_RAM_GB": str(ram_ad),
+            "CANFAR_POOL_FLAVOUR": flavour.name,
             "CANFAR_POOL_MEMORY_MARGIN": str(self.settings.memory_margin),
             "CANFAR_POOL_RELEASE": release_dir,
             # Workers need the shared worker config + head address.
@@ -75,8 +84,8 @@ class Launcher:
         ids = self.client.create(
             name=name,
             image=image,
-            cores=flavour.cores,
-            ram=flavour.ram_gb,
+            cores=cores_req,
+            ram=ram_req,
             cmd="bash",
             args=f"{self.layout.startd_script(self.settings)} {self.layout.root}",
             env=env,

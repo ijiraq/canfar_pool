@@ -49,7 +49,20 @@ __all__ = [
 
 _LOG = logging.getLogger(__name__)
 
-DEFAULT_OPS_GROUP = "canfar-pool-ops"
+
+def _is_regular_file(path: Path) -> bool:
+    """Like ``Path.is_file`` but never raises on ``EACCES`` / ``EPERM``.
+
+    Python 3.13's ``Path.is_file`` re-raises permission errors (only ignores
+    missing-path errnos).  Submitters can list ``registrations/`` but cannot
+    ``stat`` another user's ``cadcproxy.pem``; client commands must tolerate that.
+    """
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+DEFAULT_OPS_GROUP = "canfar-condor-ops"
 DEFAULT_SUBMITTERS_GROUP = "skaha-users"
 CERTIFICATE_NAME = "cadcproxy.pem"
 CONDOR_TOKEN_NAME = "condor.idtoken"
@@ -330,7 +343,15 @@ class RegisteredCredential:
 
 
 class TokenStore:
-    """Filesystem store: ``registrations/<user>/cadcproxy.pem`` (+ Condor token)."""
+    """Filesystem store: ``registrations/<user>/cadcproxy.pem`` (+ Condor token).
+
+    Condor IDTOKENS are minted into ``token_dir`` (ops-owned ``var/idtokens``)
+    when that path is set — not under ``secrets/``, which stays mode 0700 for
+    the POOL signing key.  ``chmod`` on an ACL-bearing directory resets the
+    ACL mask from the group bits; a 0700 secrets tree therefore makes named
+    user/group ACL entries ineffective for path traversal.  Client tokens
+    need a separate, submitter-traversable directory.
+    """
 
     def __init__(
         self,
@@ -339,11 +360,17 @@ class TokenStore:
         ops_group: str = DEFAULT_OPS_GROUP,
         submitters_group: str = DEFAULT_SUBMITTERS_GROUP,
         ops_user: str | None = None,
+        token_dir: Path | None = None,
+        token_domain: str = "canfar-shared",
+        legacy_token_dirs: tuple[Path, ...] = (),
     ) -> None:
         self.root = Path(root)
         self.ops_group = ops_group
         self.submitters_group = submitters_group
         self.ops_user = ops_user
+        self.token_dir = Path(token_dir) if token_dir is not None else None
+        self.token_domain = token_domain
+        self.legacy_token_dirs = tuple(Path(p) for p in legacy_token_dirs)
 
     def user_dir(self, user: str) -> Path:
         return self.root / safe_user(user)
@@ -356,14 +383,72 @@ class TokenStore:
         return self.certificate_path(user)
 
     def condor_token_path(self, user: str) -> Path:
+        """Preferred mint/install path for the user's Condor IDTOKEN."""
+        user = safe_user(user)
+        if self.token_dir is not None:
+            return self.token_dir / f"{user}@{self.token_domain}"
         return self.user_dir(user) / CONDOR_TOKEN_NAME
 
-    def _ops_read_acl(self) -> list[str]:
+    def find_condor_token(self, user: str) -> Path | None:
+        """Return an existing Condor IDTOKEN path, if any."""
+        user = safe_user(user)
+        name = f"{user}@{self.token_domain}"
+        candidates = [self.condor_token_path(user)]
+        for directory in self.legacy_token_dirs:
+            candidates.append(directory / name)
+        legacy = self.user_dir(user) / CONDOR_TOKEN_NAME
+        if legacy not in candidates:
+            candidates.append(legacy)
+        for path in candidates:
+            if _is_regular_file(path):
+                return path
+        return None
+
+    def ensure_token_dir(self) -> Path | None:
+        """Create ``token_dir`` so submitters can traverse and read their IDTOKEN.
+
+        Mode ``0750`` + group ``submitters_group`` (and ops ACL).  ACL is applied
+        *after* chmod so the mask is not zeroed by a 0700 chmod.
+        """
+        if self.token_dir is None:
+            return None
+        directory = self.token_dir
+        directory.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(directory, 0o750)
+        except PermissionError:
+            _LOG.debug("cannot chmod %s", directory)
+        gid = _resolve_gid(self.submitters_group)
+        if gid is not None:
+            try:
+                os.chown(directory, -1, gid)
+            except PermissionError:
+                _LOG.debug("cannot chgrp %s to %s", directory, self.submitters_group)
+        specs = [
+            f"g:{self.submitters_group}:r-x",
+            "m::r-x",
+        ]
+        if _resolve_gid(self.ops_group) is not None:
+            specs[0:0] = [f"g:{self.ops_group}:rwx"]
+            specs[-1] = "m::rwx"
+        if self.ops_user and _resolve_uid(self.ops_user) is not None:
+            specs.insert(0, f"u:{self.ops_user}:rwx")
+            specs[-1] = "m::rwx"
+        apply_acl(directory, *specs)
+        return directory
+
+    def _ops_dir_acl(self) -> list[str]:
+        """ACL so ops can mint ``condor.idtoken`` into the user's registration dir.
+
+        Named-user entries override group grants, so this must be ``rwx`` —
+        ``r-x`` alone blocked the scheduler from writing tokens (see register
+        flow for non-ops submitters).
+        """
         specs: list[str] = []
         if _resolve_gid(self.ops_group) is not None:
-            specs.append(f"g:{self.ops_group}:r-x")
+            specs.append(f"g:{self.ops_group}:rwx")
         if self.ops_user and _resolve_uid(self.ops_user) is not None:
-            specs.append(f"u:{self.ops_user}:r-x")
+            specs.append(f"u:{self.ops_user}:rwx")
         return specs
 
     def _ops_file_acl(self) -> list[str]:
@@ -413,12 +498,12 @@ class TokenStore:
                 f"cannot chmod {directory}; registration directory must be owned by {user}"
             ) from exc
 
-        acl = self._ops_read_acl()
+        acl = self._ops_dir_acl()
         if acl:
             apply_acl(
                 directory,
                 *acl,
-                "d:u::rw-",
+                "d:u::rwx",
                 "d:g::---",
                 "d:o::---",
                 *([f"d:{s}" for s in acl]),
@@ -452,7 +537,7 @@ class TokenStore:
         """Load the registered credential; identity is the directory name."""
         user = safe_user(user)
         path = self.certificate_path(user)
-        if not path.is_file():
+        if not _is_regular_file(path):
             return None
         expiry = certificate_expiry(path)
         expires_at = expiry.timestamp() if expiry is not None else None
@@ -478,26 +563,43 @@ class TokenStore:
         """Users with a registered certificate but no Condor IDTOKEN yet."""
         needed: list[str] = []
         for user in self.list_users():
-            if self.certificate_path(user).is_file() and not self.condor_token_path(user).is_file():
+            if _is_regular_file(self.certificate_path(user)) and self.find_condor_token(user) is None:
                 needed.append(user)
         return needed
 
     def write_condor_token(self, user: str, token: str) -> Path:
-        """Write a Condor IDTOKEN into the user's registration dir (ops only)."""
+        """Write a Condor IDTOKEN (ops only).
+
+        Prefers ops-owned ``token_dir`` so minting does not depend on write
+        access to the submitter's registration directory.
+        """
         user = safe_user(user)
         secret = token.strip()
         if not secret:
             raise TokenStoreError("empty Condor IDTOKEN")
-        directory = self.user_dir(user)
-        if not directory.is_dir():
+        if not self.user_dir(user).is_dir():
             raise TokenStoreError(f"no registration directory for {user}")
+        self.ensure_token_dir()
         path = self.condor_token_path(user)
+        path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
         with os.fdopen(fd, "w") as handle:
             handle.write(secret + "\n")
         tmp.replace(path)
+        # chmod before ACL — chmod resets the ACL mask from group bits.
         os.chmod(path, 0o640)
+        # File is owned by ops; grant the submitter read so ``canfar-pool env``
+        # can copy it into ~/.condor/tokens.d.
         file_acl = self._ops_file_acl()
-        apply_acl(path, "u::rw-", "g::r--", "o::---", *file_acl)
+        apply_acl(path, "u::rw-", f"u:{user}:r--", "g::---", "o::---", "m::r--", *file_acl)
+        # Best-effort legacy copy under registrations/<user>/ for older clients.
+        if self.token_dir is not None:
+            legacy = self.user_dir(user) / CONDOR_TOKEN_NAME
+            try:
+                legacy.write_text(secret + "\n")
+                os.chmod(legacy, 0o640)
+                apply_acl(legacy, "u::rw-", f"u:{user}:r--", "g::---", "o::---", *file_acl)
+            except OSError as exc:
+                _LOG.debug("cannot mirror Condor token into %s: %s", legacy, exc)
         return path

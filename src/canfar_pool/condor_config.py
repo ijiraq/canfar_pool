@@ -197,9 +197,11 @@ CanfarSessionId = "$ENV(CANFAR_POOL_SESSION_ID)"
 CanfarOwner = "$ENV(USER)"
 STARTD_ATTRS = $(STARTD_ATTRS) CanfarPool CanfarImage CanfarFlavour CanfarWorker CanfarSessionId CanfarOwner
 
+CANFAR_FLEXIBLE = (MY.CanfarFlavour =?= "flex")
 CANFAR_SAME_FLAVOUR = (quantize(TARGET.RequestMemory, 1024) == MY.Memory)
+CANFAR_FITS_FLEX = ($(CANFAR_FLEXIBLE) && TARGET.RequestMemory <= MY.Memory)
 CANFAR_FITS_RUNNING = (TARGET.JobStatus =?= 2 && TARGET.RequestMemory <= MY.Memory)
-START = (TARGET.RequestCpus == MY.Cpus) && (TARGET.CanfarImage == MY.CanfarImage) && (TARGET.Owner == MY.CanfarOwner) && ($(CANFAR_SAME_FLAVOUR) || $(CANFAR_FITS_RUNNING))
+START = (TARGET.RequestCpus == MY.Cpus) && (TARGET.CanfarImage == MY.CanfarImage) && (TARGET.Owner == MY.CanfarOwner) && ($(CANFAR_SAME_FLAVOUR) || $(CANFAR_FITS_FLEX) || $(CANFAR_FITS_RUNNING))
 SUSPEND = False
 PREEMPT = False
 KILL = False

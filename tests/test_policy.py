@@ -53,12 +53,25 @@ def job(**attrs: object) -> classad.ClassAd:
     return ad
 
 
-def worker(tmp_path: Path, cpus: int, memory_mb: int, image: str = IMAGE, owner: str = "alice") -> classad.ClassAd:
+def worker(
+    tmp_path: Path,
+    cpus: int,
+    memory_mb: int,
+    image: str = IMAGE,
+    owner: str = "alice",
+    flavour: str = "",
+) -> classad.ClassAd:
     settings = Settings(service_user="alice", default_image=IMAGE)
     start = macros(render_worker(PoolLayout(tmp_path), settings))["START"]
-    ad = classad.ClassAd(
-        {"Cpus": cpus, "Memory": memory_mb, "CanfarImage": image, "CanfarOwner": owner}
-    )
+    attrs: dict[str, object] = {
+        "Cpus": cpus,
+        "Memory": memory_mb,
+        "CanfarImage": image,
+        "CanfarOwner": owner,
+    }
+    if flavour:
+        attrs["CanfarFlavour"] = flavour
+    ad = classad.ClassAd(attrs)
     ad["Requirements"] = classad.ExprTree(start)
     return ad
 
@@ -96,6 +109,16 @@ def test_the_larger_worker_keeps_the_job_once_it_runs(tmp_path):
     )
     assert running.eval("RequestMemory") == 4096
     assert starts(worker(tmp_path, 1, 8192), running)
+
+
+def test_flexible_worker_accepts_sub_gb_and_small_jobs(tmp_path):
+    flex = worker(tmp_path, 1, 32768, flavour="flex")
+    tiny = job()
+    tiny["RequestMemory"] = 1  # Condor default when BPS omits request_memory
+    assert starts(flex, tiny)
+    assert starts(flex, job(RequestMemory=2048))
+    assert not starts(flex, job(RequestMemory=65536))
+    assert not starts(worker(tmp_path, 1, 32768, flavour="c1-m32"), tiny)
 
 
 def test_a_running_job_never_fits_a_smaller_worker(tmp_path):

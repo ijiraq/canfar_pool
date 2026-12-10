@@ -26,7 +26,8 @@ from .flavour import Flavour
 from .image import slug
 from .launcher import Launcher
 from .layout import PoolLayout, Settings, pool_dir_from_env
-from .poller import OwnedDemand, CondorPoller, PoolState, hold_owner_idle_jobs
+from .poller import OwnedDemand, CondorPoller, PoolState, Slot, hold_owner_idle_jobs
+from .priorities import effective_priorities, priority_of
 from .skaha import SessionClient, SkahaClient
 from .token_store import RegisteredCredential, TokenStore
 
@@ -36,6 +37,10 @@ _LOG = logging.getLogger(__name__)
 _ALIVE = ("Pending", "Running")
 _LISTING_GRACE = 120.0
 _CERT_WARN = 24 * 3600.0
+# Soft-drain sort: Pending first, then Unclaimed, then other non-Busy.
+_RANK_PENDING = 0
+_RANK_UNCLAIMED = 1
+_RANK_IDLE = 2
 
 
 @dataclass(frozen=True)
@@ -53,6 +58,16 @@ class _Accepted:
     at: float
 
 
+@dataclass(frozen=True, order=True)
+class _SoftTarget:
+    """One Skaha session safe to destroy (no Busy job)."""
+
+    rank: int
+    owner: str
+    image: str
+    session_id: str
+
+
 class Scheduler:
     """Keep enough per-owner worker sessions for idle jobs on the shared schedd."""
 
@@ -68,6 +83,7 @@ class Scheduler:
         client_factory: Callable[[Path, str], SessionClient] | None = None,
         hold_jobs: Callable[[str, str], int] | None = None,
         mint_condor_token: Callable[[str], Path] | None = None,
+        priorities_fn: Callable[[], dict[str, float]] | None = None,
     ) -> None:
         self.layout = layout
         self.settings = settings
@@ -81,6 +97,7 @@ class Scheduler:
         self.client_factory = client_factory or self._default_client
         self.hold_jobs = hold_jobs or hold_owner_idle_jobs
         self.mint_condor_token = mint_condor_token or self._mint_condor_token
+        self.priorities_fn = priorities_fn or effective_priorities
         self._lock = threading.Lock()
         self._in_flight: Counter[OwnedDemand] = Counter()
         self._accepted: dict[str, _Accepted] = {}
@@ -90,6 +107,7 @@ class Scheduler:
         self._stop = threading.Event()
         self._settings_mtime = layout.settings_mtime()
         self.launched_total = 0
+        self.drained_total = 0
         self.endpoint_problems: list[str] = []
 
     def _default_client(self, certificate: Path, _owner: str) -> SessionClient:
@@ -103,17 +121,30 @@ class Scheduler:
 
         return mint_user_condor_token(self.layout, self.settings, user)
 
-    def _mint_pending_condor_tokens(self) -> list[str]:
-        """Create Condor IDTOKENS for registrations that have a certificate only."""
+    def _mint_pending_condor_tokens(self) -> tuple[list[str], list[str], list[str]]:
+        """Create Condor IDTOKENS for registrations that have a certificate only.
+
+        Returns ``(minted, still_pending, problems)``.  Listing/mint errors are
+        returned as problems instead of aborting the whole scheduler step
+        (Python 3.13 ``Path.is_file`` re-raises ``EACCES`` on peer PEMs).
+        """
         minted: list[str] = []
-        for user in self.token_store.users_needing_condor_token():
+        problems: list[str] = []
+        try:
+            pending = self.token_store.users_needing_condor_token()
+        except OSError as exc:
+            _LOG.error("cannot list users needing Condor IDTOKEN: %s", exc)
+            return [], [], [f"cannot list pending Condor mints: {exc}"]
+        for user in pending:
             try:
                 path = self.mint_condor_token(user)
                 _LOG.info("minted Condor IDTOKEN for %s at %s", user, path)
                 minted.append(user)
             except Exception as exc:  # noqa: BLE001
                 _LOG.error("cannot mint Condor IDTOKEN for %s: %s", user, exc)
-        return minted
+                problems.append(f"{user}: cannot mint Condor IDTOKEN: {exc}")
+        still = [u for u in pending if u not in minted]
+        return minted, still, problems
 
     def _reload_settings(self) -> None:
         mtime = self.layout.settings_mtime()
@@ -142,14 +173,17 @@ class Scheduler:
         self._reload_settings()
         now = self.clock()
         problems = list(self.endpoint_problems)
-        minted = self._mint_pending_condor_tokens()
+        minted, pending_mint, mint_problems = self._mint_pending_condor_tokens()
+        problems.extend(mint_problems)
 
         try:
             state = self.poller.poll()
         except Exception as exc:  # noqa: BLE001
             _LOG.error("cannot read shared schedd: %s", exc)
             problems.append(f"cannot read the HTCondor pool: {exc}")
-            return self._write_status(now, {}, 0, problems, minted=minted)
+            return self._write_status(
+                now, {}, 0, problems, minted=minted, pending_mint=pending_mint
+            )
 
         # Collect owners that need work.
         owners = {d.owner for d in state.idle}
@@ -223,6 +257,7 @@ class Scheduler:
 
         unclaimed: Counter[OwnedDemand] = Counter()
         slots_c: Counter[OwnedDemand] = Counter()
+        useful: Counter[OwnedDemand] = Counter()
         live_names = {s.name for s in all_sessions.values()}
         for slot in state.slots:
             owner = state.slot_owners.get(slot.name, "")
@@ -233,8 +268,62 @@ class Scheduler:
                 # Still count slots that belong to owners we could not list.
                 pass
             slots_c[owned] += 1
+            useful[owned] += 1
             if slot.unclaimed:
                 unclaimed[owned] += 1
+
+        drained = 0
+        drain_reasons: list[str] = []
+        drained_ids: set[str] = set()
+        if self.settings.soft_drain:
+            budget = max(0, int(self.settings.max_drain_per_cycle))
+            n, reasons, ids = self._soft_drain_cap_overshoot(
+                all_sessions, state, by_owner_image, budget
+            )
+            drained += n
+            drain_reasons.extend(reasons)
+            drained_ids.update(ids)
+            budget -= n
+            if budget > 0:
+                n, reasons, ids = self._soft_drain_priority(
+                    all_sessions, state, state.idle, useful, budget
+                )
+                drained += n
+                drain_reasons.extend(reasons)
+                drained_ids.update(ids)
+
+            if drained:
+                # Rebuild occupancy / starting after destroys for launch math.
+                by_owner_image = Counter()
+                for session in all_sessions.values():
+                    if session.demand is not None:
+                        by_owner_image[session.owner, session.demand.image] += 1
+                for entry in accepted.values():
+                    by_owner_image[entry.demand.owner, entry.demand.image] += 1
+                for demand, count in in_flight.items():
+                    by_owner_image[demand.owner, demand.image] += count
+                registered_ids = {slot.session_id for slot in state.slots if slot.session_id}
+                registered_names = {slot.worker for slot in state.slots if slot.worker}
+                starting = Counter()
+                for session in all_sessions.values():
+                    if session.demand is None:
+                        continue
+                    if session.id not in registered_ids and session.name not in registered_names:
+                        starting[session.demand] += 1
+                for entry in accepted.values():
+                    starting[entry.demand] += 1
+                slots_c = Counter()
+                unclaimed = Counter()
+                for slot in state.slots:
+                    if slot.session_id in drained_ids:
+                        continue
+                    owner = state.slot_owners.get(slot.name, "")
+                    if not owner or slot.demand is None:
+                        continue
+                    owned = OwnedDemand(owner, slot.demand.image, slot.demand.flavour)
+                    slots_c[owned] += 1
+                    if slot.unclaimed:
+                        unclaimed[owned] += 1
 
         demands = set(state.idle) | set(starting) | set(slots_c) | set(in_flight)
         for demand in sorted(demands):
@@ -243,7 +332,10 @@ class Scheduler:
             launch = 0
             cred = self._credential_for(demand.owner)
             if need > 0 and cred is not None and not cred.expired:
-                if demand.flavour.cores > self.settings.max_cores or demand.flavour.ram_gb > self.settings.max_ram_gb:
+                if not demand.flavour.flexible and (
+                    demand.flavour.cores > self.settings.max_cores
+                    or demand.flavour.ram_gb > self.settings.max_ram_gb
+                ):
                     problems.append(
                         f"{idle} idle job(s) for {demand.owner} ask for {demand.flavour.name}, "
                         f"larger than c{self.settings.max_cores}-m{self.settings.max_ram_gb}"
@@ -265,7 +357,17 @@ class Scheduler:
             }
 
         total = len(all_sessions) + len(accepted) + sum(in_flight.values())
-        return self._write_status(now, rows, total, problems, state, minted=minted)
+        return self._write_status(
+            now,
+            rows,
+            total,
+            problems,
+            state,
+            minted=minted,
+            pending_mint=pending_mint,
+            drained=drained,
+            drain_reasons=drain_reasons,
+        )
 
     def _list_sessions(self, client: SessionClient, owner: str) -> dict[str, _Session]:
         prefix = self.layout.session_prefix(owner)
@@ -283,6 +385,198 @@ class Scheduler:
             demand = OwnedDemand(owner, image, flavour) if image and flavour else None
             out[sid] = _Session(sid, name, status, owner, demand)
         return out
+
+    def _busy_session_ids(self, state: PoolState) -> set[str]:
+        return {slot.session_id for slot in state.slots if slot.session_id and slot.busy}
+
+    def _slot_by_session(self, state: PoolState) -> dict[str, Slot]:
+        out: dict[str, Slot] = {}
+        for slot in state.slots:
+            if slot.session_id and slot.session_id not in out:
+                out[slot.session_id] = slot
+        return out
+
+    def _soft_targets(
+        self,
+        all_sessions: dict[str, _Session],
+        state: PoolState,
+        *,
+        owner: str | None = None,
+        image: str | None = None,
+    ) -> list[_SoftTarget]:
+        """Sessions safe to destroy, Pending before Unclaimed before Claimed/Idle."""
+        busy = self._busy_session_ids(state)
+        by_slot = self._slot_by_session(state)
+        targets: list[_SoftTarget] = []
+        for session in all_sessions.values():
+            if owner is not None and session.owner != owner:
+                continue
+            img = session.demand.image if session.demand else ""
+            if image is not None and img != image:
+                continue
+            if not img:
+                continue
+            if session.id in busy:
+                continue
+            slot = by_slot.get(session.id)
+            if session.status == "Pending" or slot is None:
+                rank = _RANK_PENDING
+            elif slot.unclaimed:
+                rank = _RANK_UNCLAIMED
+            elif slot.soft:
+                rank = _RANK_IDLE
+            else:
+                continue
+            targets.append(_SoftTarget(rank, session.owner, img, session.id))
+        return sorted(targets)
+
+    def _destroy_soft(
+        self,
+        all_sessions: dict[str, _Session],
+        targets: list[_SoftTarget],
+        reason: str,
+        budget: int,
+    ) -> tuple[int, list[str], set[str]]:
+        """Destroy up to ``budget`` soft targets; mutate ``all_sessions``."""
+        if budget <= 0 or not targets:
+            return 0, [], set()
+        by_owner: dict[str, list[str]] = {}
+        chosen: list[_SoftTarget] = []
+        for target in targets:
+            if len(chosen) >= budget:
+                break
+            if target.session_id not in all_sessions:
+                continue
+            chosen.append(target)
+            by_owner.setdefault(target.owner, []).append(target.session_id)
+        destroyed_ids: set[str] = set()
+        reasons: list[str] = []
+        for owner, ids in by_owner.items():
+            cred = self._credential_for(owner)
+            if cred is None or cred.expired:
+                _LOG.warning("soft drain skip %s: no usable certificate", owner)
+                continue
+            try:
+                client = self.client_factory(cred.certificate, owner)
+                client.destroy(ids)
+            except Exception as exc:  # noqa: BLE001
+                _LOG.error("soft drain destroy failed for %s: %s", owner, exc)
+                continue
+            for sid in ids:
+                all_sessions.pop(sid, None)
+                destroyed_ids.add(sid)
+                reasons.append(f"{reason} {owner} {sid}")
+            self.drained_total += len(ids)
+            _LOG.info("soft drain %s: destroyed %d session(s) for %s", reason, len(ids), owner)
+        return len(destroyed_ids), reasons, destroyed_ids
+
+    def _soft_drain_cap_overshoot(
+        self,
+        all_sessions: dict[str, _Session],
+        state: PoolState,
+        by_owner_image: Counter[tuple[str, str]],
+        budget: int,
+    ) -> tuple[int, list[str], set[str]]:
+        """Destroy soft sessions until each (owner, image) occupancy <= cap."""
+        if budget <= 0:
+            return 0, [], set()
+        pairs = sorted({(s.owner, s.demand.image) for s in all_sessions.values() if s.demand})
+        total = 0
+        reasons: list[str] = []
+        ids: set[str] = set()
+        for owner, image in pairs:
+            if budget <= 0:
+                break
+            cap = self._ensure_image(owner, image)
+            over = by_owner_image[owner, image] - cap
+            if over <= 0:
+                continue
+            targets = self._soft_targets(all_sessions, state, owner=owner, image=image)
+            n, r, destroyed = self._destroy_soft(
+                all_sessions, targets, "cap", min(budget, over)
+            )
+            by_owner_image[owner, image] -= n
+            total += n
+            reasons.extend(r)
+            ids.update(destroyed)
+            budget -= n
+        return total, reasons, ids
+
+    def _soft_drain_priority(
+        self,
+        all_sessions: dict[str, _Session],
+        state: PoolState,
+        idle: Counter[OwnedDemand],
+        useful: Counter[OwnedDemand],
+        budget: int,
+    ) -> tuple[int, list[str], set[str]]:
+        """Drain soft sessions from worse-priority owners while better ones have shortfall."""
+        if budget <= 0:
+            return 0, [], set()
+        try:
+            priorities = self.priorities_fn()
+        except Exception as exc:  # noqa: BLE001
+            _LOG.warning("priority soft drain skipped: %s", exc)
+            return 0, [], set()
+
+        shortfall_by_owner: Counter[str] = Counter()
+        for demand, count in idle.items():
+            shortfall_by_owner[demand.owner] += max(0, count - useful[demand])
+        helpers = {o for o, s in shortfall_by_owner.items() if s > 0}
+        if not helpers:
+            return 0, [], set()
+
+        best_helper_prio = min(priority_of(o, priorities) for o in helpers)
+        soft_owners = {s.owner for s in all_sessions.values()}
+        victims = sorted(
+            (
+                o
+                for o in soft_owners
+                if priority_of(o, priorities) > best_helper_prio
+                and any(
+                    t.owner == o
+                    for t in self._soft_targets(all_sessions, state, owner=o)
+                )
+            ),
+            key=lambda o: (-priority_of(o, priorities), o),
+        )
+        total = 0
+        reasons: list[str] = []
+        ids: set[str] = set()
+        remaining_shortfall = sum(shortfall_by_owner[o] for o in helpers)
+        for owner in victims:
+            if budget <= 0 or remaining_shortfall <= 0:
+                break
+            # Only drain while this victim is worse than some helper that still needs room.
+            helpers_beating = [
+                h
+                for h in helpers
+                if shortfall_by_owner[h] > 0
+                and priority_of(h, priorities) < priority_of(owner, priorities)
+            ]
+            if not helpers_beating:
+                continue
+            want = min(
+                budget,
+                remaining_shortfall,
+                sum(shortfall_by_owner[h] for h in helpers_beating),
+            )
+            targets = self._soft_targets(all_sessions, state, owner=owner)
+            n, r, destroyed = self._destroy_soft(all_sessions, targets, "priority", want)
+            total += n
+            reasons.extend(r)
+            ids.update(destroyed)
+            budget -= n
+            remaining_shortfall -= n
+            # Reduce helper shortfalls (accounting only; next poll recomputes).
+            left = n
+            for h in sorted(helpers_beating, key=lambda x: priority_of(x, priorities)):
+                if left <= 0:
+                    break
+                take = min(left, shortfall_by_owner[h])
+                shortfall_by_owner[h] -= take
+                left -= take
+        return total, reasons, ids
 
     def _image_from_name(self, owner: str, name: str) -> str | None:
         prefix = self.layout.session_prefix(owner)
@@ -339,6 +633,9 @@ class Scheduler:
         problems: list[str],
         state: PoolState | None = None,
         minted: list[str] | None = None,
+        pending_mint: list[str] | None = None,
+        drained: int = 0,
+        drain_reasons: list[str] | None = None,
     ) -> dict[str, Any]:
         status = {
             "mode": "shared",
@@ -348,7 +645,11 @@ class Scheduler:
             "demands": rows,
             "problems": problems,
             "launched_total": self.launched_total,
+            "drained": drained,
+            "drained_total": self.drained_total,
+            "drain_reasons": list(drain_reasons or []),
             "minted_condor": list(minted or []),
+            "pending_condor_mint": list(pending_mint or []),
         }
         tmp = self.layout.status_file.with_suffix(".json.tmp")
         try:
@@ -379,12 +680,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args(argv)
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
-        format="%(levelname)s %(name)s: %(message)s",
-    )
     layout = PoolLayout(Path(args.pool_dir).resolve())
     settings = layout.load_settings()
+    # Condor master discards daemon stderr; log under the pool so mint failures
+    # are visible without attaching to the process.
+    log_path = layout.head_log / "CanfarPoolSchedulerLog"
+    layout.head_log.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        handlers=[
+            logging.FileHandler(log_path),
+            logging.StreamHandler(),
+        ],
+        force=True,
+    )
     from .head import ensure_endpoint
 
     url, problems = ensure_endpoint(layout, settings)
@@ -393,7 +703,7 @@ def main(argv: list[str] | None = None) -> int:
         layout,
         settings,
         poller,
-        layout.token_store(),
+        layout.token_store(settings),
         skaha_url=url,
     )
     scheduler.endpoint_problems = list(problems)

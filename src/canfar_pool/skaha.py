@@ -35,14 +35,17 @@ class SessionClient(Protocol):
         *,
         name: str,
         image: str,
-        cores: int,
-        ram: int,
+        cores: int | None,
+        ram: int | None,
         cmd: str,
         args: str,
         env: dict[str, str],
         replicas: int = 1,
     ) -> list[str]:
-        """Create headless sessions; return the ids Skaha accepted."""
+        """Create headless sessions; return the ids Skaha accepted.
+
+        ``cores`` / ``ram`` of `None` omit those fields (Skaha flexible mode).
+        """
         ...
 
     def list_headless(self) -> list[dict[str, Any]]:
@@ -121,8 +124,8 @@ class SkahaClient:
         *,
         name: str,
         image: str,
-        cores: int,
-        ram: int,
+        cores: int | None,
+        ram: int | None,
         cmd: str,
         args: str,
         env: dict[str, str],

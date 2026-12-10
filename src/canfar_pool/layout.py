@@ -66,9 +66,17 @@ class Settings:
 
     max_cores: int = 32
     max_ram_gb: int = 192
+    flex_ram_gb: int = 32
+    """Condor MEMORY (GB) advertised by flexible workers; jobs may use up to this."""
     max_new_per_cycle: int = 20
     create_concurrency: int = 4
     poll_interval: int = 30
+    soft_drain: bool = True
+    """Destroy Pending / non-Busy workers for cap overshoot and priority reclaim."""
+
+    max_drain_per_cycle: int = 20
+    """Max soft-drain destroys per scheduler poll (all owners)."""
+
     noclaim_shutdown: int = 600
     register_timeout: int = 600
     job_lease: int = 300
@@ -86,7 +94,7 @@ class Settings:
     hold_on_expired_token: bool = True
     """Hold that owner's idle jobs when the registered certificate is missing/expired."""
 
-    ops_group: str = "canfar-pool-ops"
+    ops_group: str = "canfar-condor-ops"
     submitters_group: str = "skaha-users"
 
     @property
@@ -161,7 +169,13 @@ class PoolLayout:
 
     @property
     def tokens(self) -> Path:
+        """Condor daemon token dir under ``secrets/`` (mode 0700; not client-readable)."""
         return self.secrets / "tokens.d"
+
+    @property
+    def client_tokens(self) -> Path:
+        """Submitter IDTOKENs (``$USER@$domain``); traversable by ``submitters_group``."""
+        return self.root / "var" / "idtokens"
 
     @property
     def service_token(self) -> Path:
@@ -212,6 +226,9 @@ class PoolLayout:
             ops_group=settings.ops_group,
             submitters_group=settings.submitters_group,
             ops_user=settings.service_user,
+            token_dir=self.client_tokens,
+            token_domain=settings.domain,
+            legacy_token_dirs=(self.tokens,),
         )
 
     def user_caps_file(self, user: str) -> Path:

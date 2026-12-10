@@ -11,8 +11,9 @@
 # Environment, set by the launcher:
 #   CANFAR_POOL_BASE           base of the worker name; REPLICA_ID is appended
 #   CANFAR_POOL_IMAGE          container image this worker advertises
-#   CANFAR_POOL_CORES          cores of this session
-#   CANFAR_POOL_RAM_GB         memory of this session, GB
+#   CANFAR_POOL_CORES          cores advertised to Condor (1 for flex)
+#   CANFAR_POOL_RAM_GB         memory advertised to Condor, GB (ceiling for flex)
+#   CANFAR_POOL_FLAVOUR        cN-mM or flex (optional; derived from cores/ram)
 #   CANFAR_POOL_MEMORY_MARGIN  fraction of the memory the guard keeps free
 #   CANFAR_POOL_RELEASE        pinned release directory (optional)
 
@@ -72,7 +73,8 @@ export USER=${USER:-$(id -un)}
 export HOME=${HOME:-/arc/home/$USER}
 
 export CANFAR_POOL_WORKER=$worker
-export CANFAR_POOL_FLAVOUR="c${cores}-m${ram_gb}"
+# Launcher sets CANFAR_POOL_FLAVOUR=flex for flexible sessions.
+export CANFAR_POOL_FLAVOUR=${CANFAR_POOL_FLAVOUR:-c${cores}-m${ram_gb}}
 export CANFAR_POOL_RAM_MB=$((ram_gb * 1024))
 export CANFAR_POOL_SESSION_ID=${skaha_sessionid:-}
 export CANFAR_POOL_LOG="$POOL_DIR/log/workers/$worker"

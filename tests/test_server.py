@@ -26,7 +26,8 @@ from canfar_pool.condor_config import (
 from canfar_pool.flavour import Flavour
 from canfar_pool.layout import PoolLayout, Settings, pool_dir_from_env
 from canfar_pool.ops import register_user
-from canfar_pool.poller import OwnedDemand, PoolState, owned_job_demand
+from canfar_pool.poller import OwnedDemand, PoolState, Slot, owned_job_demand
+from canfar_pool.priorities import DEFAULT_EFFECTIVE_PRIORITY, priority_of
 from canfar_pool.scheduler import Scheduler
 from canfar_pool.token_store import (
     CERTIFICATE_NAME,
@@ -130,12 +131,57 @@ def test_ensure_user_dir_ok_when_parent_chmod_denied(tmp_path: Path, monkeypatch
 
 
 def test_users_needing_condor_token(tmp_path: Path):
-    store = TokenStore(tmp_path / "registrations")
+    store = TokenStore(tmp_path / "registrations", token_dir=tmp_path / "idtokens")
     store.put_certificate("alice", _write_pem(tmp_path / "a.pem"))
     assert store.users_needing_condor_token() == ["alice"]
     store.write_condor_token("alice", "condor-tok")
-    assert store.condor_token_path("alice").name == CONDOR_TOKEN_NAME
+    assert store.condor_token_path("alice").name == "alice@canfar-shared"
+    assert store.find_condor_token("alice") == store.condor_token_path("alice")
     assert store.users_needing_condor_token() == []
+    assert store.condor_token_path("alice").read_text().strip() == "condor-tok"
+    assert (tmp_path / "idtokens").is_dir()
+
+
+def test_users_needing_condor_token_ignores_permission_denied(tmp_path: Path, monkeypatch):
+    """Python 3.13 Path.is_file re-raises EACCES; submitters hit that on peers' PEMs."""
+    from canfar_pool import token_store as ts
+
+    store = TokenStore(tmp_path / "registrations", token_dir=tmp_path / "idtokens")
+    store.put_certificate("alice", _write_pem(tmp_path / "a.pem"))
+    store.put_certificate("bob", _write_pem(tmp_path / "b.pem"))
+    bob_pem = store.certificate_path("bob")
+
+    real_is_file = Path.is_file
+
+    def is_file_deny_bob(self, *args, **kwargs):
+        if Path(self).resolve() == bob_pem.resolve():
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_is_file(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "is_file", is_file_deny_bob)
+    # bob's PEM is invisible; alice still needs a token.
+    assert store.users_needing_condor_token() == ["alice"]
+    assert ts._is_regular_file(bob_pem) is False
+
+
+def test_find_condor_token_checks_legacy_secrets_tokens(tmp_path: Path):
+    legacy = tmp_path / "secrets" / "tokens.d"
+    legacy.mkdir(parents=True)
+    (legacy / "alice@canfar-shared").write_text("old-tok\n")
+    store = TokenStore(
+        tmp_path / "registrations",
+        token_dir=tmp_path / "idtokens",
+        legacy_token_dirs=(legacy,),
+    )
+    store.put_certificate("alice", _write_pem(tmp_path / "a.pem"))
+    assert store.find_condor_token("alice") == legacy / "alice@canfar-shared"
+    assert store.users_needing_condor_token() == []
+
+
+def test_ops_dir_acl_is_read_write(tmp_path: Path):
+    store = TokenStore(tmp_path / "registrations", ops_user="nobody")
+    # Named-user entry must be rwx so a non-owner ops process can mint tokens.
+    assert any(s.endswith(":rwx") for s in store._ops_dir_acl())
 
 
 def test_register_user_copies_home_pem(tmp_path: Path, monkeypatch):
@@ -143,7 +189,7 @@ def test_register_user_copies_home_pem(tmp_path: Path, monkeypatch):
     settings = Settings()
     layout.save_settings(settings)
     source = _write_pem(tmp_path / "home" / ".ssl" / "cadcproxy.pem")
-    monkeypatch.setattr("canfar_pool.ops.DEFAULT_CERTIFICATE", source)
+    monkeypatch.setattr("canfar_pool.ops.default_certificate", lambda: source)
     path = register_user(layout, settings)
     login = getpass.getuser()
     assert path == layout.token_store(settings).path_for(login)
@@ -161,7 +207,7 @@ def test_settings_round_trip(tmp_path: Path):
     assert loaded.service_user == "svc"
     assert loaded.default_max_workers == 7
     assert loaded.user_identity("bob") == "bob@canfar-shared"
-    assert loaded.ops_group == "canfar-pool-ops"
+    assert loaded.ops_group == "canfar-condor-ops"
     assert loaded.submitters_group == "skaha-users"
 
 
@@ -245,19 +291,22 @@ class _FakePoller:
 
 
 class _FakeClient:
-    def __init__(self):
+    def __init__(self, sessions: list[dict] | None = None):
         self.created = []
+        self.destroyed: list[str] = []
         self.certificate = None
+        self._sessions = list(sessions or [])
 
     def create(self, **kwargs):
         self.created.append(kwargs)
         return ["sid-1"]
 
     def list_headless(self):
-        return []
+        alive = {s["id"] for s in self._sessions if s["id"] not in self.destroyed}
+        return [s for s in self._sessions if s["id"] in alive]
 
     def destroy(self, ids):
-        pass
+        self.destroyed.extend(ids)
 
 
 def test_scheduler_auto_enables_and_launches(tmp_path: Path):
@@ -434,6 +483,53 @@ def test_cli_flat_commands():
         parser.parse_args(["shared", "status"])
 
 
+def test_owner_demand_rows_and_hints():
+    from canfar_pool.cli import _owner_demand_rows, _parse_demand_key, _submitter_hints
+
+    key = "aakash05 images.canfar.net/skaha/astroml:latest c1-m1"
+    assert _parse_demand_key(key) == (
+        "aakash05",
+        "images.canfar.net/skaha/astroml:latest",
+        "c1-m1",
+    )
+    demands = {
+        key: {"idle": 4, "slots": 0, "starting": 4, "unclaimed": 0, "in_flight": 0},
+        "jkavelaars images.canfar.net/lsst/sciplat-lab:latest_daily c1-m3": {
+            "idle": 100,
+            "slots": 50,
+            "starting": 0,
+            "unclaimed": 0,
+            "in_flight": 0,
+        },
+    }
+    rows = _owner_demand_rows(demands, "aakash05")
+    assert len(rows) == 1 and rows[0][2] == "c1-m1"
+    hints = _submitter_hints(
+        has_token=True,
+        proxy_ok=True,
+        rows=rows,
+        caps={"images.canfar.net/skaha/astroml:latest": 20},
+        stale=False,
+    )
+    assert any("starting" in h for h in hints)
+
+    capped = _submitter_hints(
+        has_token=True,
+        proxy_ok=True,
+        rows=[
+            (
+                key,
+                "images.canfar.net/skaha/astroml:latest",
+                "c1-m1",
+                {"idle": 4, "slots": 20, "starting": 0, "unclaimed": 0, "in_flight": 0},
+            )
+        ],
+        caps={"images.canfar.net/skaha/astroml:latest": 20},
+        stale=False,
+    )
+    assert any("at cap" in h for h in capped)
+
+
 def test_cli_register_rejects_other_user(tmp_path: Path, monkeypatch, capsys):
     monkeypatch.setenv("CANFAR_POOL_DIR", str(tmp_path / "srv"))
     layout = PoolLayout(tmp_path / "srv")
@@ -485,3 +581,163 @@ def test_cli_env(tmp_path: Path, monkeypatch):
     layout.save_settings(Settings())
     write_configs(layout, layout.load_settings(), "127.0.0.1", scheduler=False)
     assert main(["env", "--pool-dir", str(layout.root)]) == 0
+
+
+def test_priority_of_default():
+    assert priority_of("nobody", {}) == DEFAULT_EFFECTIVE_PRIORITY
+    assert priority_of("alice", {"alice": 12.5}) == 12.5
+
+
+def test_soft_drain_cap_overshoot_pending(tmp_path: Path):
+    from canfar_pool.image import slug
+
+    layout = PoolLayout(tmp_path / "server")
+    settings = Settings(
+        default_max_workers=5,
+        soft_drain=True,
+        max_drain_per_cycle=10,
+        max_new_per_cycle=0,
+    )
+    layout.save_settings(settings)
+    image = "images.canfar.net/lsst/sciplat-lab:latest_daily"
+    layout.enable_user_image("alice", image, 1)
+    store = layout.token_store(settings)
+    store.put_certificate("alice", _write_pem(tmp_path / "alice.pem"))
+    store.write_condor_token("alice", "tok")
+
+    prefix = layout.session_prefix("alice")
+    tag = slug(image)
+    sessions = [
+        {"id": "pend-1", "name": f"{prefix}{tag}-c1-m2-aaaaaa-1", "status": "Pending"},
+        {"id": "pend-2", "name": f"{prefix}{tag}-c1-m2-bbbbbb-2", "status": "Pending"},
+    ]
+    client = _FakeClient(sessions)
+    demand = OwnedDemand("alice", image, Flavour(1, 2))
+
+    sched = Scheduler(
+        layout,
+        settings,
+        _FakePoller(PoolState(idle=Counter({demand: 0}))),
+        store,
+        skaha_url="https://example.test/skaha/v1",
+        client_factory=lambda certificate, owner: client,
+        hold_jobs=lambda owner, reason: 0,
+        mint_condor_token=lambda user: store.write_condor_token(user, "x"),
+        priorities_fn=lambda: {"alice": 500.0},
+        executor=ThreadPoolExecutor(max_workers=1),
+    )
+    status = sched.step()
+    sched.executor.shutdown(wait=True)
+    assert status["drained"] == 1
+    assert client.destroyed == ["pend-1"] or set(client.destroyed) == {"pend-1"}
+    assert any(r.startswith("cap alice") for r in status["drain_reasons"])
+
+
+def test_soft_drain_priority_pending_not_busy(tmp_path: Path):
+    from canfar_pool.image import slug
+
+    layout = PoolLayout(tmp_path / "server")
+    settings = Settings(
+        soft_drain=True,
+        max_drain_per_cycle=5,
+        max_new_per_cycle=0,
+        default_max_workers=100,
+    )
+    layout.save_settings(settings)
+    image = "images.canfar.net/lsst/sciplat-lab:latest_daily"
+    layout.enable_user_image("alice", image, 100)
+    layout.enable_user_image("bob", image, 100)
+    store = layout.token_store(settings)
+    store.put_certificate("alice", _write_pem(tmp_path / "alice.pem"))
+    store.put_certificate("bob", _write_pem(tmp_path / "bob.pem"))
+    store.write_condor_token("alice", "tok")
+    store.write_condor_token("bob", "tok")
+
+    prefix_a = layout.session_prefix("alice")
+    prefix_b = layout.session_prefix("bob")
+    tag = slug(image)
+    alice_pending = f"{prefix_a}{tag}-c1-m2-aaaaaa-1"
+    alice_busy_name = f"{prefix_a}{tag}-c1-m2-bbbbbb-2"
+    bob_need = OwnedDemand("bob", image, Flavour(1, 2))
+
+    clients = {
+        "alice": _FakeClient(
+            [
+                {"id": "a-pend", "name": alice_pending, "status": "Pending"},
+                {"id": "a-busy", "name": alice_busy_name, "status": "Running"},
+            ]
+        ),
+        "bob": _FakeClient(),
+    }
+
+    state = PoolState(
+        idle=Counter({bob_need: 3}),
+        slots=[
+            Slot(
+                name="slot1@busy",
+                flavour=Flavour(1, 2),
+                image=image,
+                session_id="a-busy",
+                worker=alice_busy_name,
+                state="Claimed",
+                activity="Busy",
+            )
+        ],
+        slot_owners={"slot1@busy": "alice"},
+    )
+
+    sched = Scheduler(
+        layout,
+        settings,
+        _FakePoller(state),
+        store,
+        skaha_url="https://example.test/skaha/v1",
+        client_factory=lambda certificate, owner: clients[owner],
+        hold_jobs=lambda owner, reason: 0,
+        mint_condor_token=lambda user: store.write_condor_token(user, "x"),
+        # bob better (lower) priority than alice; bob has Running shortfall.
+        priorities_fn=lambda: {"bob": 100.0, "alice": 900.0},
+        executor=ThreadPoolExecutor(max_workers=1),
+    )
+    status = sched.step()
+    sched.executor.shutdown(wait=True)
+    assert "a-pend" in clients["alice"].destroyed
+    assert "a-busy" not in clients["alice"].destroyed
+    assert status["drained"] >= 1
+    assert any("priority alice a-pend" in r for r in status["drain_reasons"])
+
+
+def test_soft_drain_disabled(tmp_path: Path):
+    from canfar_pool.image import slug
+
+    layout = PoolLayout(tmp_path / "server")
+    settings = Settings(soft_drain=False, max_new_per_cycle=0, default_max_workers=1)
+    layout.save_settings(settings)
+    image = "img:1"
+    layout.enable_user_image("alice", image, 1)
+    store = layout.token_store(settings)
+    store.put_certificate("alice", _write_pem(tmp_path / "alice.pem"))
+    store.write_condor_token("alice", "tok")
+    prefix = layout.session_prefix("alice")
+    tag = slug(image)
+    client = _FakeClient(
+        [
+            {"id": "p1", "name": f"{prefix}{tag}-c1-m1-aaaaaa-1", "status": "Pending"},
+            {"id": "p2", "name": f"{prefix}{tag}-c1-m1-bbbbbb-2", "status": "Pending"},
+        ]
+    )
+    sched = Scheduler(
+        layout,
+        settings,
+        _FakePoller(PoolState()),
+        store,
+        skaha_url="https://example.test/skaha/v1",
+        client_factory=lambda certificate, owner: client,
+        hold_jobs=lambda owner, reason: 0,
+        mint_condor_token=lambda user: store.write_condor_token(user, "x"),
+        executor=ThreadPoolExecutor(max_workers=1),
+    )
+    status = sched.step()
+    sched.executor.shutdown(wait=True)
+    assert status["drained"] == 0
+    assert client.destroyed == []

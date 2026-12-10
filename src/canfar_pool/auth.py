@@ -1,10 +1,10 @@
 """When does the CADC credential that launches sessions run out?
 
-The scheduler creates and deletes sessions with the user's X.509 proxy
-certificate file (default ``~/.ssl/cadcproxy.pem``).  On the science
-platform that file is refreshed by the operator; the pool never calls
-``canfar login``.  Expiry of the file itself is reported by ``status``
-and the scheduler log before it bites.
+Client commands (``status``, ``register`` source) always use the login
+user's ``~/.ssl/cadcproxy.pem``.  The scheduler alone reads the copy under
+``var/registrations/<user>/`` so it can launch Skaha sessions for other
+owners whose homes are not ops-readable.  Expiry for the current user is
+reported by ``status`` from the home path.
 """
 
 from __future__ import annotations
@@ -12,9 +12,17 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from pathlib import Path
 
-__all__ = ["DEFAULT_CERTIFICATE", "certificate_expiry"]
+__all__ = ["DEFAULT_CERTIFICATE", "certificate_expiry", "default_certificate"]
 
-DEFAULT_CERTIFICATE = Path.home() / ".ssl" / "cadcproxy.pem"
+
+def default_certificate() -> Path:
+    """Return ``$HOME/.ssl/cadcproxy.pem`` for the current process user."""
+    return Path.home() / ".ssl" / "cadcproxy.pem"
+
+
+# Resolved at import for callers that still import the name; prefer
+# :func:`default_certificate` so a changed ``HOME`` is honoured.
+DEFAULT_CERTIFICATE = default_certificate()
 
 
 def certificate_expiry(path: Path | str | None = None) -> datetime | None:
@@ -26,7 +34,7 @@ def certificate_expiry(path: Path | str | None = None) -> datetime | None:
         `None` when there is no certificate at ``path`` or it cannot be
         read; the caller reports that as a problem of its own.
     """
-    path = Path(path) if path is not None else DEFAULT_CERTIFICATE
+    path = Path(path) if path is not None else default_certificate()
     try:
         data = path.read_bytes()
     except OSError:

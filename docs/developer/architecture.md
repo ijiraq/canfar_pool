@@ -32,13 +32,17 @@ directory for a private tree. There is no separate “personal mode” in code.
 
 ## Images and flavours
 
-- **Flavour** `c<cores>-m<ramGB>` from `RequestCpus` / `RequestMemory`.
+- **Flavour** `c<cores>-m<ramGB>` from `RequestCpus` / `RequestMemory`, or
+  `flex` when `RequestMemory` is missing or below 1 GB. Flexible launches
+  omit Skaha `cores` and `ram` (server flexible policy); the worker
+  advertises 1 CPU and `flex_ram_gb` of MEMORY.
 - **Image** from job attribute `CanfarImage`, or the pool `default_image`
   via a schedd job transform when the attribute is missing.
 - The scheduler keys demand by `(owner, image, flavour)`. Per-user caps
   live in `var/user-caps/<user>.json`; unknown images are auto-enabled at
   `default_max_workers`.
-- Session names: `cfs-<owner>-<slug>-cN-mM-<stamp>-<n>` (≤ 49 characters).
+- Session names: `cfs-<owner>-<slug>-cN-mM-<stamp>-<n>` or `…-flex-…`
+  (≤ 49 characters).
 
 ## Scheduler loop
 
@@ -47,16 +51,26 @@ Each poll (default 30 s):
 1. Reload `etc/pool.json` if its mtime changed.
 2. Mint Condor IDTOKENS for registrations that have a certificate only.
 3. Query idle vanilla jobs and startd slots (`CanfarPool == "shared"`).
-4. List Skaha headless sessions per owner prefix; launch enough sessions
-   to cover idle work beyond unclaimed slots, starting sessions, and
-   in-flight creates, capped by the user's image cap and
-   `max_new_per_cycle`.
-5. Hold idle jobs when that owner's registered certificate is missing or
+4. List Skaha headless sessions per owner prefix.
+5. Soft drain (when `soft_drain` is true), cloudscheduler-style — never
+   destroy a slot with Condor `Activity == Busy`:
+   - Cap overshoot: if `(owner, image)` occupancy exceeds that user's
+     image cap, destroy soft sessions (Pending first, then Unclaimed,
+     then Claimed/Idle) until under cap or `max_drain_per_cycle`.
+   - Priority reclaim: if a better Condor EffectivePriority owner has
+     Running shortfall (`idle_jobs - useful_slots`; Pending does not
+     count as useful), soft-drain worse-priority owners' surplus the
+     same way, throttled by the remaining drain budget.
+6. Launch enough sessions to cover idle work beyond unclaimed slots,
+   starting sessions, and in-flight creates, capped by the user's image
+   cap and `max_new_per_cycle`.
+7. Hold idle jobs when that owner's registered certificate is missing or
    expired (`hold_on_expired_token`).
-6. Delete Running sessions that never show a slot within `register_timeout`.
+8. Delete Running sessions that never show a slot within `register_timeout`.
 
-Workers with no claim exit after `noclaim_shutdown`; there is no explicit
-scale-down.
+Workers with no claim also exit after `noclaim_shutdown`. Soft drain is
+the explicit cross-user scale-down; owner-private `START` still prevents
+Condor from matching one user's jobs onto another's slots.
 
 ## Registry discovery
 

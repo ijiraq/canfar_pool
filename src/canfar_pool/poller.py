@@ -33,10 +33,21 @@ class Slot:
     session_id: str
     worker: str
     state: str
+    activity: str = ""
 
     @property
     def unclaimed(self) -> bool:
         return self.state == "Unclaimed"
+
+    @property
+    def busy(self) -> bool:
+        """True when a job is executing on this slot."""
+        return self.activity == "Busy"
+
+    @property
+    def soft(self) -> bool:
+        """True when destroying this slot would not kill a running job."""
+        return not self.busy
 
     @property
     def demand(self) -> Demand | None:
@@ -129,6 +140,7 @@ class CondorPoller:
             projection=[
                 "Name",
                 "State",
+                "Activity",
                 "CanfarFlavour",
                 "CanfarImage",
                 "CanfarSessionId",
@@ -147,6 +159,7 @@ class CondorPoller:
                     session_id=str(ad.get("CanfarSessionId", "")),
                     worker=str(ad.get("CanfarWorker", "")),
                     state=str(ad.get("State", "")),
+                    activity=str(ad.get("Activity", "")),
                 )
             )
         return state

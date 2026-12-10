@@ -25,6 +25,19 @@ def test_slug_is_stable_and_short():
     assert len(slug(image)) <= 19
 
 
+def test_flavour_from_request_fixed_and_flexible():
+    assert Flavour.from_request(2, 4096) == Flavour(2, 4)
+    assert Flavour.from_request(1, 1024).name == "c1-m1"
+    flex = Flavour.from_request(1, None)
+    assert flex.flexible and flex.name == "flex"
+    assert Flavour.from_request(4, 0).flexible
+    assert Flavour.from_request(1, 1).flexible  # Condor default 1 MB
+    assert Flavour.from_name("flex") == Flavour(1, 0)
+    assert Flavour.from_name("c2-m8") == Flavour(2, 8)
+    assert Flavour.in_session_name("cfs-alice-img-flex-abc-1") == Flavour(1, 0)
+    assert Flavour.in_session_name("cfs-alice-img-c2-m8-abc-1") == Flavour(2, 8)
+
+
 def test_settings_round_trip(tmp_path: Path):
     layout = PoolLayout(tmp_path)
     settings = Settings(service_user="alice", default_image="img:1", default_max_workers=20)
@@ -95,7 +108,25 @@ def test_launcher_names_and_command(tmp_path: Path):
     assert first["args"] == f"{layout.startd_script(settings)} {tmp_path}"
     assert first["env"]["CANFAR_POOL_BASE"] == base
     assert first["env"]["CANFAR_POOL_IMAGE"] == "img:1"
+    assert first["cores"] == 2 and first["ram"] == 8
     assert all(c.isalnum() or c == "-" for c in first["name"])
+
+
+def test_launcher_omits_cores_and_ram_for_flexible(tmp_path: Path):
+    layout = PoolLayout(tmp_path)
+    settings = Settings(
+        service_user="alice", default_image="img:1", release_dir=str(tmp_path), flex_ram_gb=32
+    )
+    client = _Recorder()
+    launcher = Launcher(layout, settings, client, owner="alice")
+    base, _ = launcher.launch("img:1", Flavour(1, 0), 1)
+    call = client.calls[0]
+    assert call["cores"] is None and call["ram"] is None
+    assert "flex" in call["name"]
+    assert call["env"]["CANFAR_POOL_FLAVOUR"] == "flex"
+    assert call["env"]["CANFAR_POOL_CORES"] == "1"
+    assert call["env"]["CANFAR_POOL_RAM_GB"] == "32"
+    assert Flavour.in_session_name(base + "-1", layout.session_prefix("alice")).flexible
 
 
 def test_call_with_retries():
