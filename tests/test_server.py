@@ -209,6 +209,27 @@ def test_prepare_repairs_existing_condor_credential_modes(tmp_path, monkeypatch)
         assert stat.S_IMODE(directory.stat().st_mode) == 0o700
 
 
+@pytest.mark.parametrize("existing_var", [False, True])
+def test_prepare_restricts_var_write_access(tmp_path, monkeypatch, existing_var):
+    layout = PoolLayout(tmp_path / "pool")
+    var = layout.root / "var"
+    if existing_var:
+        var.mkdir(parents=True)
+        var.chmod(0o777)
+
+    monkeypatch.setattr("canfar_pool.ops.ensure_condor", lambda settings: tmp_path)
+    monkeypatch.setattr("canfar_pool.ops.local_ip", lambda: "127.0.0.1")
+    monkeypatch.setattr("canfar_pool.ops.mint_user_condor_token", lambda *args, **kwargs: None)
+    previous_umask = os.umask(0o002)
+    try:
+        prepare(layout, Settings(release_dir=str(tmp_path)))
+    finally:
+        os.umask(previous_umask)
+
+    assert stat.S_IMODE(var.stat().st_mode) == 0o755
+    assert stat.S_IMODE(layout.registrations_dir.stat().st_mode) & stat.S_IWGRP
+
+
 def test_register_user_copies_home_pem(tmp_path: Path, monkeypatch):
     layout = PoolLayout(tmp_path / "server")
     settings = Settings()
@@ -301,6 +322,22 @@ def test_scheduler_env_includes_htcondor_pythonpath(tmp_path: Path):
     assert str(layout.head_config) in text
     write_configs(layout, settings, "127.0.0.1", scheduler=False)
     assert "PYTHONPATH=" in layout.scheduler_env_file.read_text()
+
+
+def test_condor_tools_find_published_build_without_wrapper_env(tmp_path, monkeypatch):
+    from canfar_pool.release import pick_condor_root
+
+    prefix = tmp_path / "install"
+    release = prefix / "releases" / "1.0"
+    release.mkdir(parents=True)
+    condor = prefix / "condor" / "el8"
+    master = condor / "sbin" / "condor_master"
+    master.parent.mkdir(parents=True)
+    master.touch()
+    monkeypatch.delenv("CANFAR_POOL_PREFIX", raising=False)
+    monkeypatch.delenv("CANFAR_POOL_RELEASE", raising=False)
+
+    assert pick_condor_root(release) == condor
 
 
 def test_user_caps_auto_path(tmp_path: Path):

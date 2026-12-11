@@ -22,6 +22,10 @@ logging.
 | `CANFAR_POOL_DIR` | Pool directory, defaulting to `~/canfar-condor-server`. You can also use `--pool-dir`. |
 | `CANFAR_SHARED_POOL_DIR` | Older alias, used when `CANFAR_POOL_DIR` is unset. |
 | `CANFAR_POOL_PREFIX` | Published install directory, set by its command wrapper. |
+| `CANFAR_POOL_RELEASE` | Version directory resolved from the install's `current` link, set by the wrapper. |
+
+See [Build and install the stack](README.md#build-and-install-the-stack) for
+how the install and pool directories are laid out.
 
 If the shell reports a missing token, see
 [when a submitter is waiting for a token](identity.md#when-a-submitter-is-waiting-for-a-token).

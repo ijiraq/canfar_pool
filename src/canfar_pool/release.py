@@ -51,11 +51,11 @@ def glibc_version() -> tuple[int, int] | None:
     return int(match.group(1)), int(match.group(2))
 
 
-def install_prefix() -> Path | None:
+def install_prefix(release_dir: Path | None = None) -> Path | None:
     """Return the shared install root, if one can be found.
 
     Order: ``$CANFAR_POOL_PREFIX``, ``$CANFAR_POOL_RELEASE``'s install root,
-    then a ``condor/`` directory beside the package tree, else `None`.
+    the recorded release's install root, then the package tree.
     """
     env = os.environ.get("CANFAR_POOL_PREFIX")
     if env:
@@ -65,6 +65,12 @@ def install_prefix() -> Path | None:
         path = Path(release).resolve()
         for candidate in (path.parent.parent, path.parent, path):
             if (candidate / "condor").is_dir() or (candidate / "bin" / "canfar-pool").exists():
+                return candidate
+    if release_dir is not None:
+        path = release_dir.resolve()
+        if path.parent.name == "releases":
+            candidate = path.parent.parent
+            if (candidate / "condor").is_dir():
                 return candidate
     if (PACKAGE_ROOT / "condor").is_dir():
         return PACKAGE_ROOT.resolve()
@@ -125,7 +131,7 @@ def pick_condor_root(release_dir: Path) -> Path:
     """
     # release_dir is PREFIX/releases/<ver> or the checkout root.
     candidates = []
-    prefix = install_prefix()
+    prefix = install_prefix(release_dir)
     if prefix is not None:
         try:
             candidates.append(condor_platform_dir(prefix))

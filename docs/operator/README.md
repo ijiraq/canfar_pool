@@ -8,13 +8,42 @@ are changing the package, see the [Developer guide](../developer/README.md).
 - [Pool settings and per-user image caps](settings.md)
 - [Credentials and authentication](identity.md)
 
+## Build and install the stack
+
+From the source checkout, run the build script with an absolute path to a
+dedicated install directory on ARC. The build needs Python 3 and `uv` on
+`PATH`, network access to PyPI and the HTCondor download server, and write
+access to the install directory. The script takes the install path as its
+argument. There are no CANFAR Pool variables to export for the build.
+
+```bash
+./tools/build_release.sh /arc/share/jkavelaars/canfar-pool
+```
+
+The install prefix contains the software shared by the head, submitters,
+and workers. Give those accounts read and directory traversal access.
+
+- `bin/canfar-pool` is the command wrapper. It runs the CLI from the
+  version selected by `current`.
+- `releases/<version>/` contains bundled CPython, the virtual environment
+  with CANFAR Pool and its Python dependencies, and the service scripts.
+- `condor/deb13/` and `condor/el8/` contain HTCondor executables and
+  libraries. The build sets `condor/current` for the build host. The head
+  and workers select a build for their own host's glibc at runtime.
+
+Choose a separate ARC directory for the pool state. The service account
+needs write access there. Each pool has its own `etc/` configuration,
+`spool/` queue and job files, `log/` logs, and credentials under `secrets/`
+and `var/`. Multiple pools can use the same published software with
+different state directories. The build replaces software in its target
+prefix, so use a fresh prefix when staging an upgrade for a running
+service. See [Use a new release](#use-a-new-release).
+
 ## Start the head
 
 Run these commands as the pool service account in the session that will
-host the head. Set the paths to your published install and pool directory.
-The pool directory holds the queue, spool, and logs. Keep it on ARC so
-those files survive the head session. The account and filesystem
-permissions determine who can use the pool.
+host the head. Use the same pool directory when starting a replacement
+head so it can recover the queue and spool from ARC.
 
 ```bash
 export PATH=/arc/share/jkavelaars/canfar-pool/bin:$PATH
@@ -24,6 +53,22 @@ canfar-pool init
 canfar-pool start
 canfar-pool status
 ```
+
+`PATH` selects which installation supplies the `canfar-pool` command.
+`CANFAR_POOL_DIR` selects which pool that command operates on. Set it in
+operator and submitter sessions that use this pool, or pass `--pool-dir`.
+Pointing it at a different directory selects a different pool and its own
+state.
+If neither is supplied, the CLI checks the older `CANFAR_SHARED_POOL_DIR`
+alias before defaulting to `~/canfar-condor-server`.
+
+The wrapper sets `CANFAR_POOL_PREFIX` to its install directory so the CLI
+can find the bundled HTCondor. It sets `CANFAR_POOL_RELEASE` to the version
+directory resolved from `current`. The wrapper supplies both automatically.
+On first initialization, the pool records the release path in
+`etc/pool.json` as `release_dir` for the scheduler and worker bootstrap.
+Publishing a new `current` changes which CLI the wrapper runs. Switching an
+existing pool's recorded service release is a separate step.
 
 `init` prepares the directory, configuration, and signing key. `start`
 runs the HTCondor daemons and the worker scheduler. After the head

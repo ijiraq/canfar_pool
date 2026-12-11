@@ -55,6 +55,19 @@ def master_pid(layout: PoolLayout) -> int | None:
 
 def _make_dirs(layout: PoolLayout, settings: Settings) -> None:
     local = layout.head_local
+    var = layout.root / "var"
+    try:
+        var.mkdir(mode=0o755, exist_ok=True)
+        metadata = var.lstat()
+        if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid():
+            raise PoolError(f"{var} must be a directory owned by the pool service account")
+        mode = stat.S_IMODE(metadata.st_mode)
+        if mode & 0o022:
+            # Workers validate this parent before trusting retirement requests.
+            var.chmod(mode & ~0o022, follow_symlinks=False)
+    except OSError as exc:
+        raise PoolError(f"cannot prepare pool state directory {var}: {exc}") from exc
+
     for directory in (
         layout.etc,
         layout.spool,
